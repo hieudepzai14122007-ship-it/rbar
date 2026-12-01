@@ -1,0 +1,1255 @@
+//! rbar: a native replacement for the YASB bar in ~/.config/yasb (no lyrics).
+//! One layered Win32 window, software-drawn. Layout numbers were measured from the YASB bar.
+#![windows_subsystem = "windows"]
+
+use serde::{de::IgnoredAny, Deserialize};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    io::{BufRead, BufReader},
+    mem::{size_of, zeroed, ManuallyDrop},
+    os::windows::{io::FromRawHandle, process::CommandExt},
+    process::Command,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use windows::{
+    core::*,
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        Media::Audio::{Endpoints::IAudioEndpointVolume, *},
+        Storage::FileSystem::*,
+        System::{
+            Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW, Pipes::*, Power::*,
+            SystemInformation::GetLocalTime, Threading::*,
+        },
+        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
+
+// ---- settings (were config.yaml / styles.css) ----
+const WALL_DIR: &str = r"C:\Users\admin\OneDrive\Pictures\Smol Folder";
+const QUOTA_FETCH: &str = r"C:\Tools\claude-quota\fetch-usage.ps1";
+const H: i32 = 36; // bar height
+const RAIL: i32 = 4; // strip joining the two islands
+const R: f32 = 16.0; // island corner radius
+const FG: u32 = 0xffffff;
+const ICON: u32 = 0xe6e6e6;
+const MUTED: u32 = 0x868686;
+const ACCENT: u32 = 0x4cc2ff;
+const PILL: u32 = 0x262626; // white at 15% over black
+const WS_IDLE: u32 = 0x3d3d3d;
+// ponytail: fixed pixel sizes, process is DPI-unaware so Windows scales it (blurry above 100%).
+// Go per-monitor DPI aware and scale these if the display scaling ever changes.
+
+// font slots
+const F_TEXT: usize = 0;
+const F_ICON: usize = 1;
+const F_SMALL: usize = 2;
+const F_NERD: usize = 3;
+const F_ICON14: usize = 4;
+const F_TEXT13: usize = 5;
+const F_TEXT11: usize = 6;
+const F_SEARCH: usize = 7;
+static FONTS: std::sync::OnceLock<[usize; 8]> = std::sync::OnceLock::new();
+fn font(i: usize) -> HFONT { HFONT(FONTS.get().map_or(0, |f| f[i]) as *mut c_void) }
+
+const WM_APPBAR: u32 = WM_APP + 1;
+const WM_KOMOREBI: u32 = WM_APP + 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
+static SHELLHOOK: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static KOMOREBI_UP: AtomicBool = AtomicBool::new(false);
+
+mod cc;
+mod media;
+mod search;
+mod vol;
+mod wall;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind { Launch, Ws(usize), Task(usize), Stats, Tray, Wall, Quota, Battery, Volume, Clock, Control }
+#[derive(Clone, Copy)]
+enum Btn { Left, Middle, Right, WheelUp, WheelDown }
+
+struct Task { key: String, wins: Vec<HWND>, icon: HICON }
+struct Item { x0: i32, x1: i32, kind: Kind }
+struct Part { font: usize, text: String, color: u32, gap: i32 }
+struct Seg { kind: Kind, pad: i32, parts: Vec<Part> }
+
+struct St {
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    tasks: Vec<Task>,
+    fg: HWND,
+    ws: (usize, usize), // komorebi (count, focused); count 0 = offline
+    items: Vec<Item>,
+    hover: Option<Kind>,
+    quota: Option<Quota>,
+    quota_seen: Option<SystemTime>, // write time of the quota file we last read
+    quota_alt: bool,
+    bat_alt: bool,
+    clock_alt: bool,
+    muted: bool,
+    vol: Option<IAudioEndpointVolume>,
+    stats: Option<Stats>, // CPU / RAM / network readout, toggled from the control center
+    ticks: u32,
+    sig: String,
+}
+
+thread_local!(static ST: RefCell<Option<St>> = const { RefCell::new(None) });
+
+/// Run `f` on the bar state. Re-entrant calls (a sent message arriving while we are
+/// already inside one) are dropped instead of panicking.
+fn with<T>(f: impl FnOnce(&mut St) -> T) -> Option<T> {
+    ST.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+fn cref(rgb: u32) -> COLORREF { COLORREF((rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16) }
+fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
+fn part(font: usize, text: impl Into<String>, color: u32, gap: i32) -> Part {
+    Part { font, text: text.into(), color, gap }
+}
+
+// ---------------------------------------------------------------- claude quota
+
+#[derive(Deserialize)]
+struct Quota { updated: i64, rate_limits: Limits }
+#[derive(Deserialize)]
+struct Limits { five_hour: Option<Window>, seven_day: Option<Window> }
+#[derive(Deserialize)]
+struct Window { used_percentage: f64, resets_at: i64 }
+
+fn quota_file() -> std::path::PathBuf { std::env::temp_dir().join("claude-quota.json") }
+
+fn load_quota() -> Option<Quota> {
+    serde_json::from_str(&std::fs::read_to_string(quota_file()).ok()?).ok()
+}
+
+/// Run fetch-usage.ps1, which asks Claude's servers for current usage and rewrites the quota file
+/// (it skips the call if the file is under 15 s old, and handles login renewal).
+// ponytail: a short-lived PowerShell once a minute (~0.3 s CPU) instead of an HTTPS client in the
+// bar; move the request in-process (WinHTTP) if that shows up.
+fn fetch_quota() {
+    let _ = Command::new("powershell.exe").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", QUOTA_FETCH, "-Detached"]).creation_flags(NO_WINDOW).spawn();
+}
+
+fn remaining(secs: i64) -> String {
+    let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
+    if d >= 1 { format!("{d}d {h}h") } else if h >= 1 { format!("{h}h {m}m") } else { format!("{}m", m.max(1)) }
+}
+
+/// (used %, label, time to reset). A window whose reset time has passed starts over at 0%.
+fn window(w: &Option<Window>, now: i64) -> (f64, String, String) {
+    match w {
+        Some(w) if w.resets_at > now => (w.used_percentage, format!("{:.0}%", w.used_percentage), remaining(w.resets_at - now)),
+        _ => (0.0, "0%".into(), "-".into()),
+    }
+}
+
+/// Pie glyph and colour for a usage percentage: nf-md-circle_outline, then circle_slice_1..8,
+/// green / yellow from 50% / red from 80% (as yasb-claude-quota.ps1 did for the 5-hour limit).
+fn ring(pct: f64) -> (char, u32) {
+    let step = (pct.clamp(0.0, 100.0) / 12.5).ceil() as u32;
+    let glyph = if step == 0 { '\u{F0766}' } else { char::from_u32(0xF0A9D + step).unwrap_or('?') };
+    (glyph, if pct >= 80.0 { 0xef4747 } else if pct >= 50.0 { 0xf9c74f } else { 0x4ade80 })
+}
+
+/// One limit as shown on the bar: pie glyph, colour, "29%", time until it resets.
+struct Limit { glyph: char, color: u32, text: String, reset: String }
+
+/// The 5-hour and 7-day limits and how old the numbers are. None when there is no data yet.
+fn quota_view(q: Option<&Quota>, now: i64) -> Option<(Limit, Limit, String)> {
+    let q = q?;
+    let limit = |w: &Option<Window>| {
+        let (pct, text, reset) = window(w, now);
+        let (glyph, color) = ring(pct);
+        Limit { glyph, color, text, reset }
+    };
+    let age = now - q.updated;
+    let updated = if age < 60 { "just now".into() } else { format!("{} ago", remaining(age)) };
+    Some((limit(&q.rate_limits.five_hour), limit(&q.rate_limits.seven_day), updated))
+}
+
+// ---------------------------------------------------------------- komorebi
+
+#[derive(Deserialize)]
+struct Notification { state: KState }
+#[derive(Deserialize)]
+struct KState { monitors: Ring<Monitor> }
+#[derive(Deserialize)]
+struct Ring<T> { elements: Vec<T>, focused: usize }
+#[derive(Deserialize)]
+struct Monitor { size: KRect, workspaces: Ring<IgnoredAny> }
+#[derive(Deserialize)]
+struct KRect { left: i32, top: i32 }
+
+/// (workspace count, focused index) of the primary monitor from one notification line.
+fn parse_ws(line: &str) -> Option<(usize, usize)> {
+    let n: Notification = serde_json::from_str(line).ok()?;
+    let mons = n.state.monitors.elements;
+    let m = mons.iter().find(|m| m.size.left == 0 && m.size.top == 0).or(mons.first())?;
+    Some((m.workspaces.elements.len(), m.workspaces.focused))
+}
+
+fn komorebic(args: &[&str]) {
+    let _ = Command::new("komorebic").args(args).creation_flags(NO_WINDOW).spawn();
+}
+
+/// komorebi pushes its state down a named pipe we own; forward workspace changes to the bar.
+fn komorebi_thread(hwnd: isize) {
+    let post = move |count: usize, focused: usize| unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_KOMOREBI, WPARAM(count), LPARAM(focused as isize));
+    };
+    let pipe = unsafe {
+        CreateNamedPipeW(w!(r"\\.\pipe\rbar"), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 1 << 20, 0, None)
+    };
+    if pipe.is_invalid() { return }
+    // Ask komorebi to connect, retrying every 15s until it does. Its socket file only exists
+    // while it runs, which saves spawning komorebic (~100 ms of CPU) when it is not.
+    let sock = std::env::var("LOCALAPPDATA").unwrap_or_default() + r"\komorebi\komorebi.sock";
+    std::thread::spawn(move || loop {
+        if !KOMOREBI_UP.load(Relaxed) && std::path::Path::new(&sock).exists() {
+            let _ = Command::new("komorebic").args(["subscribe-pipe", "rbar"]).creation_flags(NO_WINDOW).status();
+        }
+        std::thread::sleep(Duration::from_secs(15));
+    });
+    let file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(pipe.0) });
+    loop {
+        unsafe { let _ = ConnectNamedPipe(pipe, None); }
+        KOMOREBI_UP.store(true, Relaxed);
+        for line in BufReader::new(&*file).lines() {
+            let Ok(line) = line else { break };
+            if let Some((count, focused)) = parse_ws(&line) { post(count, focused) }
+        }
+        KOMOREBI_UP.store(false, Relaxed);
+        unsafe { let _ = DisconnectNamedPipe(pipe); }
+        post(0, 0);
+    }
+}
+
+// ---------------------------------------------------------------- taskbar
+
+unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> BOOL {
+    let out = &mut *(lp.0 as *mut Vec<HWND>);
+    let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+    let app = ex & WS_EX_APPWINDOW.0 != 0;
+    // cheapest checks first: this runs for every top-level window, every 2 seconds
+    if !IsWindowVisible(h).as_bool() || ex & WS_EX_TOOLWINDOW.0 != 0 || GetWindowTextLengthW(h) == 0 {
+        return true.into();
+    }
+    let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+    let mut cloaked = 0u32; // set for windows on other komorebi workspaces and suspended UWP apps
+    let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4);
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(h, &mut cls) as usize;
+    if cloaked == 0
+        && (app || (!owned && ex & WS_EX_NOACTIVATE.0 == 0))
+        && String::from_utf16_lossy(&cls[..n]) != "Windows.UI.Core.CoreWindow"
+    {
+        out.push(h);
+    }
+    true.into()
+}
+
+unsafe fn exe_of(h: HWND) -> String {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+        let mut buf = [0u16; 512];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(p);
+        if ok { return String::from_utf16_lossy(&buf[..n as usize]) }
+    }
+    format!("pid:{pid}")
+}
+
+unsafe fn icon_of(h: HWND, exe: &str) -> HICON {
+    for kind in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
+        let mut r = 0usize;
+        SendMessageTimeoutW(h, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut r));
+        if r != 0 { return HICON(r as *mut c_void) }
+    }
+    for idx in [GCLP_HICONSM, GCLP_HICON] {
+        let r = GetClassLongPtrW(h, idx);
+        if r != 0 { return HICON(r as *mut c_void) }
+    }
+    // ponytail: exe icons are never freed (one small icon per distinct app ever opened).
+    let mut fi = SHFILEINFOW::default();
+    SHGetFileInfoW(PCWSTR(wide(exe).as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut fi), size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
+    fi.hIcon
+}
+
+/// One entry per running exe, in first-seen order; windows inside an entry are in z-order.
+// ponytail: groups by exe, so all Store apps share ApplicationFrameHost's icon.
+// Resolve the package (AppUserModelID) per window if those need telling apart.
+unsafe fn refresh_tasks(st: &mut St) {
+    let mut wins: Vec<HWND> = Vec::new();
+    let _ = EnumWindows(Some(enum_cb), LPARAM(&mut wins as *mut Vec<HWND> as isize));
+    for t in &mut st.tasks { t.wins.clear() }
+    for h in wins {
+        let key = exe_of(h);
+        match st.tasks.iter_mut().find(|t| t.key == key) {
+            Some(t) => t.wins.push(h),
+            None => {
+                let icon = icon_of(h, &key);
+                st.tasks.push(Task { key, wins: vec![h], icon });
+            }
+        }
+    }
+    st.tasks.retain(|t| !t.wins.is_empty());
+    st.fg = GetForegroundWindow();
+}
+
+unsafe fn activate(st: &St, i: usize) {
+    let Some(t) = st.tasks.get(i) else { return };
+    let top = t.wins[0];
+    if top != st.fg {
+        if IsIconic(top).as_bool() { let _ = ShowWindow(top, SW_RESTORE); }
+        let _ = SetForegroundWindow(top);
+    } else if t.wins.len() > 1 {
+        let _ = SetForegroundWindow(t.wins[t.wins.len() - 1]); // cycle through the group
+    } else {
+        let _ = PostMessageW(Some(top), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+    }
+}
+
+// ---------------------------------------------------------------- system bits
+
+/// Volume control of the default output (eRender) or microphone (eCapture).
+// ponytail: the bar re-opens the output once a minute rather than on device-change callbacks,
+// so its mute icon can lag up to a minute after switching output device.
+unsafe fn endpoint(flow: EDataFlow) -> Option<IAudioEndpointVolume> {
+    let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    e.GetDefaultAudioEndpoint(flow, eConsole).ok()?.Activate(CLSCTX_ALL, None).ok()
+}
+
+// ---------------------------------------------------------------- sys stats
+
+struct Stats { idle: u64, busy: u64, rx: u64, tx: u64, at: std::time::Instant, text: String }
+
+fn stats_file() -> String { std::env::var("LOCALAPPDATA").unwrap_or_default() + r"\rbar-sysstats" }
+
+fn rate(bytes: u64, secs: f64) -> String {
+    let b = bytes as f64 / secs.max(0.1);
+    if b >= 1048576.0 { format!("{:.0} MB/s", b / 1048576.0) } else if b >= 1024.0 { format!("{:.0} KB/s", b / 1024.0) } else { format!("{b:.0} B/s") }
+}
+
+/// Read CPU, memory and network counters; speeds and CPU % come from the change since `prev`.
+unsafe fn sample_stats(prev: Option<&Stats>) -> Stats {
+    use windows::Win32::NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp};
+    let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    let (mut i, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let _ = GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u));
+    let (idle, busy) = (ft(i), ft(k) + ft(u) - ft(i)); // kernel time includes idle time
+    let mut mem = windows::Win32::System::SystemInformation::MEMORYSTATUSEX { dwLength: size_of::<windows::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32, ..zeroed() };
+    let _ = windows::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut mem);
+    let (mut rx, mut tx) = (0u64, 0u64);
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if GetIfTable2(&mut table).is_ok() {
+        let t = &*table;
+        for row in std::slice::from_raw_parts(t.Table.as_ptr(), t.NumEntries as usize) {
+            // physical adapters only: filter layers repeat the same traffic
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            if flags & 1 != 0 && flags & 2 == 0 && row.OperStatus == IfOperStatusUp {
+                rx += row.InOctets;
+                tx += row.OutOctets;
+            }
+        }
+        FreeMibTable(table as *const c_void);
+    }
+    let at = std::time::Instant::now();
+    let text = match prev {
+        Some(p) => {
+            let secs = at.duration_since(p.at).as_secs_f64();
+            let (di, db) = (idle.saturating_sub(p.idle), busy.saturating_sub(p.busy));
+            let cpu = db * 100 / (di + db).max(1);
+            format!("CPU {cpu}%   RAM {}%   \u{2193} {} \u{2191} {}", mem.dwMemoryLoad, rate(rx.saturating_sub(p.rx), secs), rate(tx.saturating_sub(p.tx), secs))
+        }
+        None => format!("CPU -   RAM {}%", mem.dwMemoryLoad),
+    };
+    Stats { idle, busy, rx, tx, at, text }
+}
+
+/// Show or hide the stats on the bar; remembered across restarts.
+unsafe fn set_stats(on: bool) {
+    let _ = if on { std::fs::write(stats_file(), "") } else { std::fs::remove_file(stats_file()) };
+    with(|st| {
+        st.stats = on.then(|| sample_stats(None));
+        paint(st);
+    });
+}
+
+/// Native menus (right-click, power plan pickers) in dark mode, via uxtheme's unnamed exports.
+unsafe fn dark_menus() {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+    if let Some(set_mode) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
+        let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
+        set_mode(2); // ForceDark
+    }
+    if let Some(flush) = GetProcAddress(ux, PCSTR(136 as *const u8)) {
+        let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+        flush();
+    }
+}
+
+/// Native popup menu at the cursor; returns the index picked. `true` items get a check mark.
+unsafe fn pick(owner: HWND, items: &[(String, bool)]) -> Option<usize> {
+    let m = CreatePopupMenu().ok()?;
+    for (i, (label, checked)) in items.iter().enumerate() {
+        let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(m, flags, i + 1, PCWSTR(wide(label).as_ptr()));
+    }
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let _ = SetForegroundWindow(owner); // so the menu closes when clicking elsewhere
+    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, owner, None);
+    let _ = DestroyMenu(m);
+    (cmd.0 > 0).then(|| cmd.0 as usize - 1)
+}
+
+/// Press the keys in order, release in reverse.
+unsafe fn combo(keys: &[VIRTUAL_KEY]) {
+    let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..zeroed() } },
+    };
+    let inputs: Vec<INPUT> = keys.iter().map(|&k| key(k, false)).chain(keys.iter().rev().map(|&k| key(k, true))).collect();
+    SendInput(&inputs, size_of::<INPUT>() as i32);
+}
+
+/// Open a URI or folder. Goes through explorer.exe because ShellExecute in-process
+/// pulls ~17 MB of shell DLLs into the bar for good.
+fn shell(target: &str) {
+    let _ = Command::new("explorer.exe").arg(target).spawn();
+}
+
+fn random_wallpaper() {
+    let files = wall::files();
+    if files.is_empty() { return }
+    let pick = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as usize) % files.len();
+    wall::apply(files[pick].clone());
+}
+
+// ---------------------------------------------------------------- layout + drawing
+
+unsafe fn right_segs(st: &St) -> Vec<Seg> {
+    let icon = |kind, glyph: char| Seg { kind, pad: 6, parts: vec![part(F_ICON, glyph, ICON, 0)] };
+    let mut segs = Vec::new();
+    if let Some(s) = &st.stats {
+        segs.push(Seg { kind: Kind::Stats, pad: 12, parts: vec![part(F_TEXT, s.text.as_str(), 0xcccccc, 0)] });
+    }
+    segs.push(Seg { kind: Kind::Tray, pad: 8, parts: vec![part(F_SMALL, '\u{E972}', ICON, 0)] });
+    segs.push(icon(Kind::Wall, '\u{E7AA}'));
+
+    let nb = "\u{A0}\u{A0}";
+    let parts = match quota_view(st.quota.as_ref(), now()) {
+        None => {
+            let mut p = vec![part(F_NERD, '\u{F0766}', MUTED, 0), part(F_TEXT, format!("{nb}-"), MUTED, 0)];
+            if st.quota_alt { p.push(part(F_TEXT, format!("{nb}not connected - run claude in a terminal to log in"), FG, 0)) }
+            p
+        }
+        Some((five, week, updated)) => {
+            // both limits, each a pie and its percentage: 5-hour first, then 7-day
+            let mut p = Vec::new();
+            for (i, l) in [&five, &week].into_iter().enumerate() {
+                p.push(part(F_NERD, l.glyph, l.color, 0));
+                p.push(part(F_TEXT, format!("{nb}{}", l.text), l.color, if i == 0 { 10 } else { 0 }));
+            }
+            if st.quota_alt {
+                p.push(part(F_TEXT, format!("{nb}{nb}5h resets {}  |  7d resets {}  |  updated {updated}", five.reset, week.reset), FG, 0));
+            }
+            p
+        }
+    };
+    segs.push(Seg { kind: Kind::Quota, pad: 6, parts });
+
+    let mut ps = SYSTEM_POWER_STATUS::default();
+    if GetSystemPowerStatus(&mut ps).is_ok() && ps.BatteryFlag & 128 == 0 && ps.BatteryLifePercent <= 100 {
+        let (pct, plugged) = (ps.BatteryLifePercent, ps.ACLineStatus == 1);
+        let (glyph, color) = match pct {
+            _ if plugged => ('\u{E83E}', ICON),
+            0..=10 => ('\u{E850}', 0xef4747),
+            11..=25 => ('\u{E852}', 0xf9c74f),
+            26..=75 => ('\u{E855}', ICON),
+            76..=95 => ('\u{E858}', ICON),
+            _ => ('\u{E83F}', ICON),
+        };
+        let mut label = format!("{pct}%");
+        if st.bat_alt {
+            label += " | ";
+            label += &match ps.BatteryLifeTime {
+                _ if plugged => "plugged in".to_string(),
+                u32::MAX => "-".to_string(),
+                secs => remaining(secs as i64),
+            };
+        }
+        segs.push(Seg { kind: Kind::Battery, pad: 6, parts: vec![part(F_ICON, glyph, color, 4), part(F_TEXT, label, FG, 0)] });
+    }
+
+    segs.push(icon(Kind::Volume, if st.muted { '\u{E74F}' } else { '\u{E995}' }));
+
+    let t = GetLocalTime();
+    let clock = if st.clock_alt {
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        format!("{}, {:02} {} {:02}:{:02}", DAYS[t.wDayOfWeek as usize % 7], t.wDay, MONTHS[(t.wMonth as usize + 11) % 12], t.wHour, t.wMinute)
+    } else {
+        format!("{:02}:{:02}", t.wHour, t.wMinute)
+    };
+    segs.push(Seg { kind: Kind::Clock, pad: 11, parts: vec![part(F_TEXT, clock, FG, 0)] });
+    segs.push(icon(Kind::Control, '\u{E712}'));
+    segs
+}
+
+/// Everything that can change between timer ticks, to skip repaints when nothing did.
+unsafe fn signature(st: &St) -> String {
+    let mut s = format!("{:?}{:?}", st.ws, st.fg.0);
+    for t in &st.tasks { s += &t.key }
+    for seg in right_segs(st) { for p in seg.parts { s += &p.text } }
+    s
+}
+
+/// Draw (or just measure) one run of text, vertically centred; returns its width.
+unsafe fn text(dc: HDC, font: HFONT, x: i32, s: &str, color: u32, draw: bool) -> i32 {
+    SelectObject(dc, font.into());
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, &w, &mut size);
+    if draw {
+        SetTextColor(dc, cref(color));
+        let mut rc = RECT { left: x, top: 0, right: x + size.cx, bottom: H - 1 };
+        DrawTextW(dc, &mut w, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_NOCLIP);
+    }
+    size.cx
+}
+
+/// Draw text vertically centred on `cy`, either starting at `x` or centred on it.
+unsafe fn label(dc: HDC, f: usize, x: i32, cy: i32, s: &str, color: u32, centered: bool) {
+    SelectObject(dc, font(f).into());
+    SetTextColor(dc, cref(color));
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let (mut rc, align) = if centered {
+        (RECT { left: x - 200, top: cy - 20, right: x + 200, bottom: cy + 20 }, DT_CENTER)
+    } else {
+        (RECT { left: x, top: cy - 20, right: x + 400, bottom: cy + 20 }, DT_LEFT)
+    };
+    DrawTextW(dc, &mut w, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | align);
+}
+
+/// How much (0..=1) of pixel (x, y) the rounded rectangle x0..x1, y0..y1 covers.
+fn rounded(x: i32, y: i32, x0: i32, x1: i32, y0: i32, y1: i32, r: f32) -> f32 {
+    let dx = ((x as f32 + 0.5 - (x0 + x1) as f32 / 2.0).abs() - ((x1 - x0) as f32 / 2.0 - r)).max(0.0);
+    let dy = ((y as f32 + 0.5 - (y0 + y1) as f32 / 2.0).abs() - ((y1 - y0) as f32 / 2.0 - r)).max(0.0);
+    (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0)
+}
+
+/// A 32-bit bitmap we draw into with GDI and by hand, then hand to a layered window.
+// ponytail: a fresh bitmap per repaint (270 KB for the bar; repaints are rare).
+// Keep one around if repaints ever become frequent.
+struct Canvas { dc: HDC, bmp: HBITMAP, old: HGDIOBJ, px: &'static mut [u32], w: i32, h: i32 }
+
+impl Canvas {
+    unsafe fn new(w: i32, h: i32) -> Option<Canvas> {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..zeroed() },
+            ..zeroed()
+        };
+        let dc = CreateCompatibleDC(None);
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        let old = SelectObject(dc, bmp.into());
+        SetBkMode(dc, TRANSPARENT);
+        let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize); // starts all zero
+        Some(Canvas { dc, bmp, old, px, w, h })
+    }
+
+    /// Anti-aliased rounded rectangle, blended over what is already there.
+    unsafe fn pill(&mut self, x0: i32, x1: i32, y0: i32, y1: i32, r: f32, rgb: u32) {
+        let _ = GdiFlush(); // GDI batches; keep its drawing ordered with ours
+        for y in y0.max(0)..y1.min(self.h) {
+            for x in x0.max(0)..x1.min(self.w) {
+                let a = rounded(x, y, x0, x1, y0, y1, r);
+                let p = &mut self.px[(y * self.w + x) as usize];
+                let ch = |shift: u32| {
+                    let (old, new) = ((*p >> shift & 0xff) as f32, (rgb >> shift & 0xff) as f32);
+                    ((old + (new - old) * a) as u32) << shift
+                };
+                *p = ch(16) | ch(8) | ch(0);
+            }
+        }
+    }
+
+    /// Set alpha to a rounded rectangle filling the canvas. Edge pixels were painted over black,
+    /// so their colour is already scaled by the same coverage (premultiplied).
+    unsafe fn clip_round(&mut self, r: f32) {
+        let _ = GdiFlush();
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let a = (rounded(x, y, 0, self.w, 0, self.h, r) * 255.0) as u32;
+                let p = &mut self.px[(y * self.w + x) as usize];
+                *p = *p & 0xff_ffff | a << 24;
+            }
+        }
+    }
+
+    /// Show the bitmap as the layered window `hwnd` at screen position (x, y).
+    unsafe fn present(self, hwnd: HWND, x: i32, y: i32) { self.present_alpha(hwnd, x, y, 255) }
+
+    /// Same, with the whole window faded to `alpha`. Keeps the canvas, for animations.
+    unsafe fn present_alpha(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) {
+        let (pos, size, src) = (POINT { x, y }, SIZE { cx: self.w, cy: self.h }, POINT::default());
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8, ..zeroed() };
+        let _ = UpdateLayeredWindow(hwnd, None, Some(&pos), Some(&size), Some(self.dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Opacity (0..=255) of the bar shape at a pixel: top rail plus the two islands, each with an
+/// S-curve on its inner side; square where it meets the screen edge.
+fn cover(x: i32, y: i32, left_end: i32, right_start: i32, w: i32) -> u32 {
+    if y < RAIL { return 255 }
+    let (mut px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+    let mut end = left_end as f32;
+    if x >= w / 2 { (px, end) = (w as f32 - px, (w - right_start) as f32) } // mirror the right island
+    let mid = RAIL as f32 + R;
+    let dist = |cx: f32, cy: f32| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+    let a = if px >= end + R { 0.0 }
+        else if px > end { if py < mid { dist(end + R, mid) - R + 0.5 } else { 0.0 } } // concave, under the rail
+        else if px > end - R && py > mid { R - dist(end - R, mid) + 0.5 } // convex bottom corner
+        else { 1.0 };
+    (a.clamp(0.0, 1.0) * 255.0) as u32
+}
+
+unsafe fn paint(st: &mut St) {
+    let w = st.w;
+    if w <= 0 { return }
+    let Some(mut c) = Canvas::new(w, H) else { return };
+    let dc = c.dc;
+    st.items.clear();
+    let hover = st.hover;
+
+    let draw_seg = |items: &mut Vec<Item>, c: &mut Canvas, seg: &Seg, x: i32| -> i32 {
+        let width: i32 = 2 * seg.pad + seg.parts.iter().map(|p| text(dc, font(p.font), 0, &p.text, 0, false) + p.gap).sum::<i32>();
+        if seg.kind == Kind::Stats { c.pill(x + 2, x + width - 2, 7, H - 7, 10.0, 0x0d0d0d) }
+        if hover == Some(seg.kind) { c.pill(x, x + width, 4, H - 4, 14.0, PILL) }
+        let mut cx = x + seg.pad;
+        for p in &seg.parts { cx += text(dc, font(p.font), cx, &p.text, p.color, true) + p.gap }
+        items.push(Item { x0: x, x1: x + width, kind: seg.kind });
+        x + width
+    };
+    let mut items = Vec::new();
+
+    // left island: launcher, komorebi workspaces, taskbar
+    let launch = Seg { kind: Kind::Launch, pad: 6, parts: vec![part(F_ICON, '\u{E71E}', ICON, 0)] };
+    let mut x = draw_seg(&mut items, &mut c, &launch, 0) + 6;
+    for i in 0..st.ws.0 {
+        let (dot, color) = if i == st.ws.1 { (32, ACCENT) } else { (12, WS_IDLE) };
+        c.pill(x + 3, x + 3 + dot, 12, 24, 6.0, color);
+        items.push(Item { x0: x, x1: x + dot + 6, kind: Kind::Ws(i) });
+        x += dot + 6;
+    }
+    x += 13 + 6;
+    for (i, t) in st.tasks.iter().enumerate() {
+        let active = t.wins.contains(&st.fg);
+        let width = if active { 50 } else { 34 };
+        x += 2;
+        if active || hover == Some(Kind::Task(i)) { c.pill(x, x + width, 5, 31, 12.0, PILL) }
+        let _ = DrawIconEx(dc, x + (width - 16) / 2, 10, t.icon, 16, 16, 0, None, DI_NORMAL);
+        items.push(Item { x0: x, x1: x + width, kind: Kind::Task(i) });
+        x += width + 2;
+    }
+    let left_end = x + 6 + 12;
+
+    // right island, laid out from the screen edge inwards
+    let segs = right_segs(st);
+    let total: i32 = segs.iter().map(|s| 2 * s.pad + s.parts.iter().map(|p| text(dc, font(p.font), 0, &p.text, 0, false) + p.gap).sum::<i32>()).sum();
+    let mut x = w - total;
+    let right_start = x - 12;
+    for seg in &segs { x = draw_seg(&mut items, &mut c, seg, x) }
+    st.items = items;
+
+    // GDI leaves alpha at 0: stamp the bar shape into the alpha channel
+    let _ = GdiFlush();
+    for y in 0..H {
+        for x in 0..w {
+            let p = &mut c.px[(y * w + x) as usize];
+            *p = match cover(x, y, left_end, right_start, w) {
+                255 => *p | 0xff00_0000,
+                a => a << 24, // edge pixels are plain black, so premultiplied colour is 0
+            };
+        }
+    }
+    c.present(st.hwnd, st.x, st.y);
+}
+
+// ---------------------------------------------------------------- system tray
+//
+// Apps hand their tray icons to whichever "Shell_TrayWnd" window is topmost. We keep a hidden
+// window of that class on top, note every icon that goes past, and pass each message on to the
+// real taskbar so Windows' own tray keeps working. (Same approach as glzr-io's systray-util.)
+
+const TRAY_COLS: usize = 5;
+const TRAY_CELL: i32 = 36; // 16px icon + 10px padding
+const TRAY_PAD: i32 = 4;
+const POPUP_BG: u32 = 0x1c1c1c;
+const POPUP_EDGE: u32 = 0x3a3a3a;
+const POPUP_HOVER: u32 = 0x333333;
+
+struct TrayIcon { hwnd: HWND, uid: u32, guid: GUID, msg: u32, version: u32, icon: HICON, hidden: bool }
+struct Tray { popup: HWND, icons: Vec<TrayIcon>, hover: Option<usize>, x: i32, y: i32 }
+
+impl Tray {
+    fn shown(&self) -> impl Iterator<Item = &TrayIcon> {
+        self.icons.iter().filter(|i| !i.hidden && !i.icon.is_invalid() && !system_icon(&i.guid))
+    }
+    fn size(&self) -> (i32, i32) {
+        let n = self.shown().count().max(1);
+        let (cols, rows) = (n.min(TRAY_COLS) as i32, n.div_ceil(TRAY_COLS) as i32);
+        (cols * TRAY_CELL + 2 * TRAY_PAD, rows * TRAY_CELL + 2 * TRAY_PAD)
+    }
+    fn cell_at(&self, x: i32, y: i32) -> Option<usize> {
+        let (col, row) = ((x - TRAY_PAD).div_euclid(TRAY_CELL), (y - TRAY_PAD).div_euclid(TRAY_CELL));
+        if col < 0 || row < 0 || col >= TRAY_COLS as i32 { return None }
+        let i = row as usize * TRAY_COLS + col as usize;
+        (i < self.shown().count()).then_some(i)
+    }
+}
+
+/// Windows' own volume / network / battery icons; the bar already shows those (YASB hid them too).
+fn system_icon(g: &GUID) -> bool {
+    (0x7820AE73..=0x7820AE78).contains(&g.data1) && g.data2 == 0x23E3 && g.data3 == 0x4229
+}
+
+thread_local!(static TRAY: RefCell<Tray> = const {
+    RefCell::new(Tray { popup: HWND(std::ptr::null_mut()), icons: Vec::new(), hover: None, x: 0, y: 0 })
+});
+
+fn tray<T>(f: impl FnOnce(&mut Tray) -> T) -> Option<T> {
+    TRAY.with(|t| t.try_borrow_mut().ok().map(|mut t| f(&mut t)))
+}
+
+/// What Shell_NotifyIcon sends: NOTIFYICONDATAW, but with 32-bit handles.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NotifyData {
+    cb: u32, hwnd: u32, uid: u32, flags: u32, msg: u32, hicon: u32, tip: [u16; 128], state: u32, state_mask: u32,
+    info: [u16; 256], version: u32, info_title: [u16; 64], info_flags: u32, guid: GUID, balloon_icon: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TrayMsg { magic: i32, kind: u32, data: NotifyData }
+
+/// Apply one add / modify / set-version / delete to our icon list.
+unsafe fn on_tray_msg(m: &TrayMsg) {
+    let d = &m.data;
+    let hwnd = HWND(d.hwnd as i32 as isize as *mut c_void);
+    let by_guid = d.flags & NIF_GUID.0 != 0 && d.guid != GUID::zeroed();
+    let visible = tray(|t| {
+        let pos = t.icons.iter().position(|i| if by_guid { i.guid == d.guid } else { i.hwnd == hwnd && i.uid == d.uid });
+        if m.kind == NIM_DELETE.0 {
+            if let Some(p) = pos { let _ = DestroyIcon(t.icons.remove(p).icon); }
+        } else if [NIM_ADD.0, NIM_MODIFY.0, NIM_SETVERSION.0].contains(&m.kind) {
+            let p = pos.unwrap_or_else(|| {
+                t.icons.push(TrayIcon { hwnd, uid: d.uid, guid: if by_guid { d.guid } else { GUID::zeroed() }, msg: 0, version: 0, icon: HICON::default(), hidden: false });
+                t.icons.len() - 1
+            });
+            let i = &mut t.icons[p];
+            if !hwnd.is_invalid() { (i.hwnd, i.uid) = (hwnd, d.uid) }
+            if d.flags & NIF_MESSAGE.0 != 0 { i.msg = d.msg }
+            if d.flags & NIF_ICON.0 != 0 {
+                // keep our own copy: the app is free to destroy its icon right after the call
+                if let Ok(copy) = CopyIcon(HICON(d.hicon as i32 as isize as *mut c_void)) {
+                    let _ = DestroyIcon(i.icon);
+                    i.icon = copy;
+                }
+            }
+            if d.flags & NIF_STATE.0 != 0 && d.state_mask & NIS_HIDDEN.0 != 0 { i.hidden = d.state & NIS_HIDDEN.0 != 0 }
+            if m.kind == NIM_SETVERSION.0 { i.version = d.version }
+        }
+        IsWindowVisible(t.popup).as_bool()
+    });
+    if visible == Some(true) { tray(|t| paint_tray(t)); }
+}
+
+unsafe extern "system" fn spy_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_TIMER && wp.0 == 2 {
+        // ask once the message loop is running: a request sent during startup goes unanswered
+        let _ = KillTimer(Some(h), 2);
+        announce();
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER {
+        // the real taskbar keeps raising itself; stay above it so apps find us first
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return LRESULT(0);
+    }
+    if msg == WM_COPYDATA {
+        if let Some(cd) = (lp.0 as *const COPYDATASTRUCT).as_ref() {
+            if cd.dwData == 1 && cd.cbData as usize >= 8 + 24 {
+                // older apps send a shorter NOTIFYICONDATA: copy what came, the rest stays zero
+                let mut m: TrayMsg = zeroed();
+                std::ptr::copy_nonoverlapping(cd.lpData as *const u8, &mut m as *mut TrayMsg as *mut u8, (cd.cbData as usize).min(size_of::<TrayMsg>()));
+                on_tray_msg(&m);
+            } else if cd.dwData == 3 && cd.cbData >= 8 {
+                // "where is my icon?" (apps place their flyouts with this): say it is under the cursor
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                let corner = if std::ptr::read_unaligned((cd.lpData as *const i32).add(1)) == 1 { 0 } else { 16 };
+                return LRESULT(((p.x + corner) as u16 as isize) | ((p.y + corner) as u16 as isize) << 16);
+            }
+        }
+    }
+    // everything the taskbar would care about goes on to the real one (appbar messages included)
+    let real = FindWindowExW(None, Some(h), w!("Shell_TrayWnd"), None).ok().filter(|r| !r.is_invalid());
+    match (real, msg) {
+        (Some(real), WM_COPYDATA | WM_ACTIVATEAPP | WM_COMMAND | WM_USER) => SendMessageW(real, msg, Some(wp), Some(lp)),
+        (Some(real), m) if m > WM_USER => {
+            let _ = PostMessageW(Some(real), msg, wp, lp);
+            DefWindowProcW(h, msg, wp, lp)
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+unsafe fn paint_tray(t: &Tray) {
+    let (w, h) = t.size();
+    let Some(mut c) = Canvas::new(w, h) else { return };
+    c.pill(0, w, 0, h, 8.0, POPUP_EDGE);
+    c.pill(1, w - 1, 1, h - 1, 7.0, POPUP_BG);
+    for (i, icon) in t.shown().enumerate() {
+        let (x, y) = (TRAY_PAD + (i % TRAY_COLS) as i32 * TRAY_CELL, TRAY_PAD + (i / TRAY_COLS) as i32 * TRAY_CELL);
+        if t.hover == Some(i) { c.pill(x, x + TRAY_CELL, y, y + TRAY_CELL, 6.0, POPUP_HOVER) }
+        let _ = DrawIconEx(c.dc, x + 10, y + 10, icon.icon, 16, 16, 0, None, DI_NORMAL);
+    }
+    c.clip_round(8.0);
+    c.present(t.popup, t.x, t.y);
+}
+
+/// Open the popup centred under screen x `cx` with its top at `top`, or close it if it is open.
+unsafe fn toggle_tray(cx: i32, top: i32) {
+    let Some(popup) = tray(|t| t.popup) else { return };
+    if IsWindowVisible(popup).as_bool() {
+        let _ = ShowWindow(popup, SW_HIDE);
+        return;
+    }
+    let ready = tray(|t| {
+        t.icons.retain(|i| {
+            let alive = IsWindow(Some(i.hwnd)).as_bool(); // apps that crashed never removed their icon
+            if !alive { let _ = DestroyIcon(i.icon); }
+            alive
+        });
+        let w = t.size().0;
+        (t.x, t.y, t.hover) = ((cx - w / 2).clamp(4, GetSystemMetrics(SM_CXSCREEN) - w - 4), top, None);
+        paint_tray(t);
+        t.shown().count() > 0
+    });
+    if ready == Some(true) {
+        let _ = ShowWindow(popup, SW_SHOW);
+        let _ = SetForegroundWindow(popup); // so clicking anywhere else closes it
+    }
+}
+
+/// Pass a mouse event on to the app that owns the icon, the way the taskbar would.
+unsafe fn tray_click(i: usize, mouse: u32) {
+    let Some(Some((hwnd, uid, cb, version))) = tray(|t| t.shown().nth(i).map(|i| (i.hwnd, i.uid, i.msg, i.version))) else { return };
+    if cb == 0 || !IsWindow(Some(hwnd)).as_bool() { return }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let _ = AllowSetForegroundWindow(pid); // lets the app's menu or window come to the front
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let send = |m: u32| {
+        // version 4 icons get the cursor position and (event, id); older ones get id and event
+        let (w, l) = if version > 3 {
+            ((p.x as u16 as usize) | (p.y as u16 as usize) << 16, ((m & 0xffff) | (uid & 0xffff) << 16) as i32 as isize)
+        } else {
+            (uid as usize, m as isize)
+        };
+        let _ = SendNotifyMessageW(hwnd, cb, WPARAM(w), LPARAM(l));
+    };
+    send(mouse);
+    if version >= 3 {
+        match mouse {
+            WM_LBUTTONUP => send(NIN_SELECT),
+            WM_RBUTTONUP => send(WM_CONTEXTMENU),
+            _ => {}
+        }
+    }
+}
+
+unsafe extern "system" fn popup_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+    let set_hover = |k: Option<usize>| {
+        tray(|t| {
+            if k != t.hover {
+                t.hover = k;
+                paint_tray(t);
+            }
+        });
+    };
+    match msg {
+        WM_MOUSEMOVE => {
+            set_hover(tray(|t| t.cell_at(x, y)).flatten());
+            let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let _ = TrackMouseEvent(&mut t);
+        }
+        WM_MOUSELEAVE => set_hover(None),
+        WM_ACTIVATE if wp.0 & 0xffff == 0 => { let _ = ShowWindow(h, SW_HIDE); }
+        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => { let _ = ShowWindow(h, SW_HIDE); }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => {
+            if let Some(i) = tray(|t| t.cell_at(x, y)).flatten() { tray_click(i, msg) }
+        }
+        _ => return DefWindowProcW(h, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+/// Create the hidden tray window and the popup, then ask running apps to (re)announce their icons.
+unsafe fn start_tray(inst: HINSTANCE) {
+    let spy_class = WNDCLASSW { lpfnWndProc: Some(spy_proc), hInstance: inst, lpszClassName: w!("Shell_TrayWnd"), ..zeroed() };
+    let popup_class = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(popup_proc), hInstance: inst, lpszClassName: w!("rbar-tray"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..zeroed() };
+    RegisterClassW(&spy_class);
+    RegisterClassW(&popup_class);
+    let Ok(popup) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("rbar-tray"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None) else { return };
+    let Ok(spy) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("Shell_TrayWnd"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None) else { return };
+    tray(|t| t.popup = popup);
+    // be on top *before* asking: apps answer within milliseconds and would find Explorer's tray instead
+    let _ = SetWindowPos(spy, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetTimer(Some(spy), 1, 200, None);
+    SetTimer(Some(spy), 2, 500, None);
+}
+
+/// Ask every app to (re)send its tray icon.
+unsafe fn announce() {
+    let created = TASKBAR_CREATED.load(Relaxed);
+    let _ = SendNotifyMessageW(HWND_BROADCAST, created, WPARAM(0), LPARAM(0));
+    // broadcasts skip message-only windows, which is where many apps (Steam, Riot...) keep their icon
+    let mut after = None;
+    while let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), after, None, None) {
+        if h.is_invalid() { break }
+        let _ = PostMessageW(Some(h), created, WPARAM(0), LPARAM(0));
+        after = Some(h);
+    }
+}
+
+// ---------------------------------------------------------------- our own tray icon
+
+const WM_TRAY: u32 = WM_APP + 3;
+static ICON_FILE: &[u8] = include_bytes!("../assets/rbar.ico");
+
+/// The 32px frame of rbar.ico. Its frames are PNGs, which CreateIconFromResourceEx takes as they are.
+unsafe fn app_icon() -> Option<HICON> {
+    let u32_at = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(ICON_FILE.get(i..i + 4)?.try_into().ok()?)) };
+    let n = ICON_FILE.get(4).copied()? as usize;
+    let e = (0..n).map(|k| 6 + 16 * k).find(|&e| ICON_FILE.get(e) == Some(&32))?;
+    let (len, off) = (u32_at(e + 8)? as usize, u32_at(e + 12)? as usize);
+    CreateIconFromResourceEx(ICON_FILE.get(off..off + len)?, true, 0x30000, 32, 32, IMAGE_FLAGS(0)).ok()
+}
+
+/// Put (or take away) rbar's own icon in the tray; the tray window above relays it to Windows' tray
+/// and to the popup on the bar. Also re-run when Explorer restarts.
+unsafe fn tray_icon(hwnd: HWND, add: bool) {
+    let mut nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..zeroed() };
+    if add {
+        let Some(icon) = app_icon() else { return };
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = icon;
+        for (d, c) in nid.szTip.iter_mut().zip("rbar - click to exit".encode_utf16()) { *d = c }
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        let _ = DestroyIcon(icon); // the tray keeps its own copy
+    } else {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+// ---------------------------------------------------------------- window
+
+/// Reserve the strip at the top of the primary screen (stacks under any other appbar).
+unsafe fn dock(st: &mut St) {
+    let mut abd = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: st.hwnd,
+        uEdge: ABE_TOP,
+        rc: RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: H },
+        ..zeroed()
+    };
+    SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+    abd.rc.bottom = abd.rc.top + H;
+    SHAppBarMessage(ABM_SETPOS, &mut abd);
+    (st.x, st.y, st.w) = (abd.rc.left, abd.rc.top, abd.rc.right - abd.rc.left);
+}
+
+unsafe fn tick(st: &mut St) {
+    st.ticks += 1;
+    // ask the server for fresh numbers every minute; pick up any rewrite of the file within a tick
+    if st.ticks % 30 == 1 { fetch_quota() }
+    let seen = quota_file().metadata().and_then(|m| m.modified()).ok();
+    if seen != st.quota_seen {
+        st.quota_seen = seen;
+        st.quota = load_quota();
+    }
+    if st.ticks % 30 == 0 || st.vol.is_none() {
+        st.vol = endpoint(eRender);
+    }
+    if let Some(m) = st.vol.as_ref().and_then(|v| v.GetMute().ok()) { st.muted = m.as_bool() }
+    if st.stats.is_some() { st.stats = Some(sample_stats(st.stats.as_ref())) }
+    refresh_tasks(st);
+    let sig = signature(st);
+    if sig != st.sig {
+        st.sig = sig;
+        paint(st);
+    }
+}
+
+/// Handle a click or wheel step on `kind`. Returns true when the caller should show the menu.
+unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
+    use {Btn::*, Kind::*};
+    match (kind, btn) {
+        // The other popups YASB drew itself (launcher, calendar, control center, audio menu)
+        // open the Windows equivalents here.
+        (Some(Launch), Left) => search::toggle(),
+        (Some(Launch), Middle) => combo(&[VK_LWIN, VK_S]), // Windows' own search
+        (Some(Ws(i)), Left) => komorebic(&["focus-workspace", &i.to_string()]),
+        (Some(Ws(_)), WheelUp) => komorebic(&["cycle-workspace", "previous"]),
+        (Some(Ws(_)), WheelDown) => komorebic(&["cycle-workspace", "next"]),
+        (Some(Task(i)), Left) => activate(st, i),
+        (Some(Tray), Left) => {
+            let arrow = st.items.iter().find(|i| i.kind == Tray).map_or(st.w / 2, |i| (i.x0 + i.x1) / 2);
+            toggle_tray(st.x + arrow, st.y + H + 6);
+        }
+        (Some(Wall), Left) => wall::toggle(),
+        (Some(Wall), Middle) => shell(WALL_DIR),
+        (Some(Wall), Right) => random_wallpaper(),
+        (Some(Quota), Left) => st.quota_alt = !st.quota_alt,
+        (Some(Quota), Right) => {
+            fetch_quota();
+        }
+        (Some(Battery), Left) => st.bat_alt = !st.bat_alt,
+        (Some(Volume), Left) => {
+            let icon = st.items.iter().find(|i| i.kind == Volume).map_or(st.w / 2, |i| (i.x0 + i.x1) / 2);
+            vol::toggle(st.x + icon, st.y + H + 6);
+        }
+        (Some(Volume), Right) => {
+            combo(&[VK_VOLUME_MUTE]);
+            st.muted = !st.muted; // the next tick confirms
+        }
+        (Some(Volume), WheelUp) => combo(&[VK_VOLUME_UP]),
+        (Some(Volume), WheelDown) => combo(&[VK_VOLUME_DOWN]),
+        (Some(Clock), Left) => shell("ms-actioncenter:"),
+        (Some(Clock), Middle) => st.clock_alt = !st.clock_alt,
+        (Some(Control), Left) => cc::toggle(st.x + st.w - 8, st.y + H + 8),
+        (_, Right) => return true,
+        _ => return false,
+    }
+    paint(st);
+    false
+}
+
+unsafe fn menu(h: HWND) {
+    if pick(h, &[("Exit rbar".into(), false)]) == Some(0) { let _ = DestroyWindow(h); }
+}
+
+unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let x = (lp.0 & 0xffff) as i16 as i32;
+    let hit = |st: &St, x: i32| st.items.iter().find(|i| x >= i.x0 && x < i.x1).map(|i| i.kind);
+    match msg {
+        WM_TIMER => { with(|st| tick(st)); }
+        WM_HOTKEY if wp.0 == 2 => search::toggle(), // Alt+Space
+        WM_HOTKEY => wall::toggle(), // Alt+E, YASB's gallery shortcut
+        WM_MOUSEMOVE => {
+            with(|st| {
+                let k = hit(st, x);
+                if k != st.hover {
+                    st.hover = k;
+                    paint(st);
+                }
+            });
+            let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let _ = TrackMouseEvent(&mut t);
+        }
+        WM_MOUSELEAVE => {
+            with(|st| {
+                st.hover = None;
+                paint(st);
+            });
+        }
+        WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL => {
+            let wheel_up = (wp.0 >> 16) as i16 > 0;
+            let show_menu = with(|st| {
+                let (btn, x) = match msg {
+                    WM_LBUTTONUP => (Btn::Left, x),
+                    WM_MBUTTONUP => (Btn::Middle, x),
+                    WM_RBUTTONUP => (Btn::Right, x),
+                    _ => (if wheel_up { Btn::WheelUp } else { Btn::WheelDown }, x - st.x), // wheel gives screen coords
+                };
+                let k = hit(st, x);
+                act(st, k, btn)
+            });
+            if show_menu == Some(true) { menu(h) }
+        }
+        WM_APPBAR if wp.0 as u32 == ABN_FULLSCREENAPP => {
+            // step behind fullscreen games and video
+            let z = if lp.0 != 0 { HWND_BOTTOM } else { HWND_TOPMOST };
+            let _ = SetWindowPos(h, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        WM_APPBAR | WM_DISPLAYCHANGE => {
+            if msg == WM_DISPLAYCHANGE || wp.0 as u32 == ABN_POSCHANGED {
+                with(|st| {
+                    dock(st);
+                    paint(st);
+                });
+            }
+        }
+        WM_KOMOREBI => {
+            with(|st| {
+                st.ws = (wp.0, lp.0 as usize);
+                paint(st);
+            });
+        }
+        WM_TRAY => {
+            if matches!(lp.0 as u32 & 0xffff, WM_LBUTTONUP | WM_RBUTTONUP) { menu(h) }
+        }
+        WM_DESTROY => {
+            tray_icon(h, false);
+            let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: h, ..zeroed() };
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+            PostQuitMessage(0);
+        }
+        // Explorer restarted (or we announced ourselves): it has forgotten our reserved strip
+        _ if msg == TASKBAR_CREATED.load(Relaxed) => {
+            let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: h, uCallbackMessage: WM_APPBAR, ..zeroed() };
+            SHAppBarMessage(ABM_NEW, &mut abd);
+            tray_icon(h, true); // also the first add: start_tray broadcasts this message at startup
+            with(|st| {
+                dock(st);
+                paint(st);
+            });
+        }
+        // created / destroyed / activated / replaced (title-change spam is ignored)
+        _ if msg == SHELLHOOK.load(Relaxed) && matches!(wp.0 & 0x7fff, 1 | 2 | 4 | 13) => {
+            with(|st| {
+                refresh_tasks(st);
+                paint(st);
+            });
+        }
+        _ => return DefWindowProcW(h, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+fn main() {
+    unsafe {
+        if FindWindowW(w!("rbar"), None).is_ok_and(|h| !h.is_invalid()) { return } // already running
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst, lpszClassName: w!("rbar"), hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(), ..zeroed() };
+        RegisterClassW(&class);
+        let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("rbar"), w!("rbar"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None) else { return };
+
+        let font = |face: PCWSTR, px: i32, weight: i32| {
+            CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face)
+        };
+        let fonts = [
+            font(w!("Segoe UI Variable Text"), 12, 600),
+            font(w!("Segoe Fluent Icons"), 16, 400),
+            font(w!("Segoe Fluent Icons"), 12, 400),
+            font(w!("JetBrainsMono NFP"), 18, 400),
+            font(w!("Segoe Fluent Icons"), 14, 400),
+            font(w!("Segoe UI Variable Text"), 13, 600),
+            font(w!("Segoe UI Variable Text"), 11, 600),
+            font(w!("Segoe UI Variable Display"), 20, 400),
+        ];
+        let _ = FONTS.set(fonts.map(|f| f.0 as usize));
+        dark_menus();
+
+        let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: WM_APPBAR, ..zeroed() };
+        SHAppBarMessage(ABM_NEW, &mut abd);
+        ST.with(|s| {
+            *s.borrow_mut() = Some(St {
+                hwnd, x: 0, y: 0, w: 0, tasks: Vec::new(), fg: HWND::default(), ws: (0, 0), items: Vec::new(), hover: None,
+                quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, muted: false, vol: None, stats: std::path::Path::new(&stats_file()).exists().then(|| sample_stats(None)), ticks: 0, sig: String::new(),
+            })
+        });
+        with(|st| {
+            dock(st);
+            tick(st); // first read of mute state and windows, then the first paint
+        });
+        SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Relaxed);
+        let _ = RegisterShellHookWindow(hwnd);
+        SetTimer(Some(hwnd), 1, 2000, None);
+        let _ = RegisterHotKey(Some(hwnd), 1, MOD_ALT | MOD_NOREPEAT, 0x45);
+        let _ = RegisterHotKey(Some(hwnd), 2, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
+        start_tray(inst);
+        let raw = hwnd.0 as isize;
+        std::thread::spawn(move || komorebi_thread(raw));
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg); // WM_KEYDOWN -> WM_CHAR, for typing into search
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_matches_the_powershell_widget() {
+        let q: Quota = serde_json::from_str(
+            r#"{"updated":1000,"rate_limits":{"five_hour":{"used_percentage":51,"resets_at":8200},"seven_day":{"used_percentage":29,"resets_at":90000}}}"#,
+        ).unwrap();
+        let (five, week, updated) = quota_view(Some(&q), 1000).unwrap();
+        assert_eq!((five.glyph, five.color, five.text.as_str()), ('\u{F0AA2}', 0xf9c74f, "51%")); // slice 5 of 8, yellow
+        assert_eq!((week.glyph, week.color, week.text.as_str()), ('\u{F0AA0}', 0x4ade80, "29%")); // slice 3, green
+        assert_eq!((five.reset.as_str(), week.reset.as_str(), updated.as_str()), ("2h 0m", "1d 0h", "just now"));
+        let (five, _, _) = quota_view(Some(&q), 9000).unwrap(); // 5-hour window has reset
+        assert_eq!((five.glyph, five.text.as_str()), ('\u{F0766}', "0%"));
+        assert!(quota_view(None, 0).is_none());
+    }
+
+    #[test]
+    fn komorebi_state_gives_primary_monitor_workspaces() {
+        let line = r#"{"event":{"type":"FocusWorkspaceNumber","content":2},"state":{"is_paused":false,"monitors":{"elements":[
+            {"name":"side","size":{"left":-1366,"top":110,"right":1366,"bottom":768},"workspaces":{"elements":[{"name":"a"},{}],"focused":0}},
+            {"name":"main","size":{"left":0,"top":0,"right":1920,"bottom":1080},"workspaces":{"elements":[{},{},{}],"focused":2}}],"focused":1}}}"#;
+        assert_eq!(parse_ws(&line.replace('\n', "")), Some((3, 2)));
+        assert_eq!(parse_ws("not json"), None);
+    }
+
+    #[test]
+    fn bar_shape() {
+        let (le, rs, w) = (200, 1640, 1920);
+        assert_eq!(cover(900, 2, le, rs, w), 255); // rail
+        assert_eq!(cover(900, 20, le, rs, w), 0); // gap between islands is see-through
+        assert_eq!(cover(100, 20, le, rs, w), 255); // left island
+        assert_eq!(cover(1800, 20, le, rs, w), 255); // right island
+        assert_eq!(cover(199, 35, le, rs, w), 0); // rounded bottom corner
+        assert_eq!(cover(0, 35, le, rs, w), 255); // square at the left screen edge
+        assert_eq!(cover(w - 1, 35, le, rs, w), 255); // and the right
+    }
+}
