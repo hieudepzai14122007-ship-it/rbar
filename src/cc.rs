@@ -4,7 +4,6 @@
 use super::*;
 use windows::Win32::System::{
     LibraryLoader::{GetProcAddress, LoadLibraryW},
-    Registry::*,
     Shutdown::*,
 };
 
