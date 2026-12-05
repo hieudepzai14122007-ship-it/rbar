@@ -1,0 +1,83 @@
+# rbar
+
+A lightweight top bar for Windows 11, written in Rust on plain Win32. One layered window drawn in
+software, no web view and no runtime: the release build is a single ~550 KB exe.
+
+Everything on the bar is a **plugin**. Pick which plugins sit on the left and right islands, and in
+what order, by dragging them around in the settings window.
+
+![Settings: layout tab](docs/settings-layout.png)
+
+## Plugins
+
+| Plugin | On the bar | Click |
+|---|---|---|
+| Launcher | Search icon | Spotlight-style app search (also <kbd>Alt</kbd>+<kbd>Space</kbd>); middle click opens Windows search |
+| Workspaces | One dot per [komorebi](https://github.com/LGUG2Z/komorebi) workspace | Focus a workspace; wheel cycles them |
+| Taskbar | One icon per running app | Activate, cycle its windows, or minimise |
+| Sys stats | CPU, RAM, network speed | |
+| Tray | Arrow that opens the tray icons | The apps' own tray menus |
+| Wallpaper | Picture icon | Wallpaper gallery (also <kbd>Alt</kbd>+<kbd>E</kbd>); right click picks a random one |
+| Claude quota | 5-hour and 7-day usage pies | Shows reset times; right click refreshes |
+| Battery | Level and charging state | Shows time remaining |
+| Volume | Speaker icon | Volume panel with per-app sliders; right click mutes, wheel changes volume |
+| Clock | Time, optionally the date | Opens the notification center; middle click flips the date |
+| Control center | `...` | Quick toggles, volume / mic / brightness sliders, power plan, media controls |
+
+## Settings
+
+Open the settings window from the bar's right-click menu, rbar's tray icon, or with
+`rbar --settings` while the bar is running.
+
+- **Layout**: three zones, *Left island*, *Right island* and *Available* (not on the bar). Drag a
+  chip to reorder it, move it to the other island, or drop it on Available to hide it. Esc cancels
+  a drag. Click a chip to see that plugin's options.
+- **Options**: clock format and date, the wallpaper folder and gallery hotkey, the search hotkey,
+  the quota script. Hotkeys are recorded: click the box and press the new combination.
+- **General**: accent colour, start with Windows, the settings file, reset everything.
+
+![Dragging a plugin](docs/settings-drag.png)
+
+Every change is saved at once to `%APPDATA%\rbar\settings.json`, which you can also edit by hand;
+the bar picks up the change within two seconds. Missing keys take their defaults, so the file only
+needs what you want to change:
+
+```json
+{
+  "left": ["launcher", "workspaces", "taskbar"],
+  "right": ["stats", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"],
+  "accent": "#4cc2ff",
+  "plugins": {
+    "launcher":  { "hotkey": "Alt+Space" },
+    "wallpaper": { "dir": "C:\\Users\\you\\Pictures\\Wallpapers", "hotkey": "Alt+E" },
+    "quota":     { "script": "C:\\Tools\\claude-quota\\fetch-usage.ps1" },
+    "clock":     { "h24": true, "date": false }
+  }
+}
+```
+
+Hotkeys are written like `Alt+E`, `Ctrl+Shift+F5` or `Win+Space`; an empty string turns one off.
+
+![Settings: general tab](docs/settings-general.png)
+
+## Build
+
+Needs Rust (stable, MSVC toolchain) on Windows 11.
+
+```powershell
+cargo build --release
+cargo test
+```
+
+The exe is `target\release\rbar.exe`. Run it once and it docks at the top of the primary screen;
+running it again while it's up does nothing (or opens settings with `--settings`). To start it
+with Windows, turn on *Start with Windows* in the General tab.
+
+## Notes
+
+- The Claude quota plugin reads `%TEMP%\claude-quota.json`, which an external PowerShell script
+  (the `quota.script` setting) refreshes once a minute.
+- Workspaces need komorebi running; rbar subscribes to it over a named pipe.
+- rbar is DPI-unaware and its sizes are fixed pixels, so it is sharpest at 100% display scaling.
+- The folder and file pickers in settings run as a short-lived `rbar --pick` process, so the
+  shell's dialog libraries never load into the bar itself.
