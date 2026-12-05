@@ -178,7 +178,7 @@ unsafe fn paint(s: &mut Search) {
     let tw = if shown.is_empty() { 0 } else { text(dc, font(F_SEARCH), 0, shown, 0, false) };
     if s.query.is_empty() { cc::label_fit(dc, F_SEARCH, x0 + 4, right, cy, "Search apps", MUTED) }
     else { cc::label_fit(dc, F_SEARCH, x0, right, cy, shown, FG) }
-    k.pill(x0 + tw + 1, x0 + tw + 3, cy - 12, cy + 12, 1.0, ACCENT);
+    k.pill(x0 + tw + 1, x0 + tw + 3, cy - 12, cy + 12, 1.0, cfg().accent());
 
     // results: icon, name over folder; the selected row gets a pill
     if !s.hits.is_empty() {

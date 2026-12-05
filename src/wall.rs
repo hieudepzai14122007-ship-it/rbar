@@ -40,7 +40,7 @@ fn gal<T>(f: impl FnOnce(&mut Gal) -> T) -> Option<T> {
 
 /// Images in the wallpaper folder, sorted by name like YASB's scanner.
 pub(crate) fn files() -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(WALL_DIR).into_iter().flatten().flatten().map(|e| e.path())
+    let mut v: Vec<PathBuf> = std::fs::read_dir(cfg().plugins.wallpaper.dir.clone()).into_iter().flatten().flatten().map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "png", "bmp", "webp"].contains(&e.to_ascii_lowercase().as_str())))
         .collect();
     v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));

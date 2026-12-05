@@ -192,7 +192,7 @@ unsafe fn refresh(c: &mut Cc) {
     c.mic = endpoint(eCapture);
     let mute = |v: &Option<IAudioEndpointVolume>| v.as_ref().and_then(|v| v.GetMute().ok()).is_some_and(|m| m.as_bool());
     let level = |v: &Option<IAudioEndpointVolume>| v.as_ref().and_then(|v| v.GetMasterVolumeLevelScalar().ok());
-    c.on = [dnd().unwrap_or(false), mute(&c.out), mute(&c.mic), false, false, dark(), std::path::Path::new(&stats_file()).exists()]; // not with(): toggle() runs inside the bar's borrow
+    c.on = [dnd().unwrap_or(false), mute(&c.out), mute(&c.mic), false, false, dark(), cfg().has("stats")];
     c.level[0] = level(&c.out);
     c.level[1] = level(&c.mic);
     c.plan = active_plan().map_or("Unknown".into(), |g| plan_name(&g));

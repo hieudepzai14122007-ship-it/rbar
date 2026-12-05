@@ -28,16 +28,13 @@ use windows::{
     },
 };
 
-// ---- settings (were config.yaml / styles.css) ----
-const WALL_DIR: &str = r"C:\Users\admin\OneDrive\Pictures\Smol Folder";
-const QUOTA_FETCH: &str = r"C:\Tools\claude-quota\fetch-usage.ps1";
+// ---- look (paths, hotkeys, accent and the plugin layout are in settings.json) ----
 const H: i32 = 36; // bar height
 const RAIL: i32 = 4; // strip joining the two islands
 const R: f32 = 16.0; // island corner radius
 const FG: u32 = 0xffffff;
 const ICON: u32 = 0xe6e6e6;
 const MUTED: u32 = 0x868686;
-const ACCENT: u32 = 0x4cc2ff;
 const PILL: u32 = 0x262626; // white at 15% over black
 const WS_IDLE: u32 = 0x3d3d3d;
 // ponytail: fixed pixel sizes, process is DPI-unaware so Windows scales it (blurry above 100%).
@@ -57,6 +54,7 @@ fn font(i: usize) -> HFONT { HFONT(FONTS.get().map_or(0, |f| f[i]) as *mut c_voi
 
 const WM_APPBAR: u32 = WM_APP + 1;
 const WM_KOMOREBI: u32 = WM_APP + 2;
+const WM_OPEN_SETTINGS: u32 = WM_APP + 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 static SHELLHOOK: AtomicU32 = AtomicU32::new(0);
@@ -65,9 +63,12 @@ static KOMOREBI_UP: AtomicBool = AtomicBool::new(false);
 
 mod cc;
 mod media;
+mod prefs;
 mod search;
+mod settings;
 mod vol;
 mod wall;
+use settings::cfg;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind { Launch, Ws(usize), Task(usize), Stats, Tray, Wall, Quota, Battery, Volume, Clock, Control }
@@ -96,7 +97,7 @@ struct St {
     clock_alt: bool,
     muted: bool,
     vol: Option<IAudioEndpointVolume>,
-    stats: Option<Stats>, // CPU / RAM / network readout, toggled from the control center
+    stats: Option<Stats>, // CPU / RAM / network readout, while the "stats" plugin is on the bar
     ticks: u32,
     sig: String,
 }
@@ -136,7 +137,8 @@ fn load_quota() -> Option<Quota> {
 // ponytail: a short-lived PowerShell once a minute (~0.3 s CPU) instead of an HTTPS client in the
 // bar; move the request in-process (WinHTTP) if that shows up.
 fn fetch_quota() {
-    let _ = Command::new("powershell.exe").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", QUOTA_FETCH, "-Detached"]).creation_flags(NO_WINDOW).spawn();
+    let script = cfg().plugins.quota.script.clone();
+    let _ = Command::new("powershell.exe").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script, "-Detached"]).creation_flags(NO_WINDOW).spawn();
 }
 
 fn remaining(secs: i64) -> String {
@@ -334,8 +336,6 @@ unsafe fn endpoint(flow: EDataFlow) -> Option<IAudioEndpointVolume> {
 
 struct Stats { idle: u64, busy: u64, rx: u64, tx: u64, at: std::time::Instant, text: String }
 
-fn stats_file() -> String { std::env::var("LOCALAPPDATA").unwrap_or_default() + r"\rbar-sysstats" }
-
 fn rate(bytes: u64, secs: f64) -> String {
     let b = bytes as f64 / secs.max(0.1);
     if b >= 1048576.0 { format!("{:.0} MB/s", b / 1048576.0) } else if b >= 1024.0 { format!("{:.0} KB/s", b / 1024.0) } else { format!("{b:.0} B/s") }
@@ -377,13 +377,29 @@ unsafe fn sample_stats(prev: Option<&Stats>) -> Stats {
     Stats { idle, busy, rx, tx, at, text }
 }
 
-/// Show or hide the stats on the bar; remembered across restarts.
+/// Put the stats plugin on the bar (first on the right island) or take it off; saved to settings.
 unsafe fn set_stats(on: bool) {
-    let _ = if on { std::fs::write(stats_file(), "") } else { std::fs::remove_file(stats_file()) };
+    settings::update(|s| {
+        s.left.retain(|p| p != "stats");
+        s.right.retain(|p| p != "stats");
+        if on { s.right.insert(0, "stats".into()) }
+    });
+    settings_changed();
+}
+
+/// The settings were changed from inside rbar (settings window, control center): the bar follows.
+unsafe fn settings_changed() {
     with(|st| {
-        st.stats = on.then(|| sample_stats(None));
+        register_hotkeys(st.hwnd);
+        st.stats = cfg().has("stats").then(|| sample_stats(st.stats.as_ref()));
         paint(st);
     });
+    prefs::refresh();
+}
+
+/// Let go of the bar's hotkeys, so the settings window can record a new combination.
+unsafe fn pause_hotkeys() {
+    with(|st| for id in [1, 2] { let _ = UnregisterHotKey(Some(st.hwnd), id); });
 }
 
 /// Native menus (right-click, power plan pickers) in dark mode, via uxtheme's unnamed exports.
@@ -440,17 +456,26 @@ fn random_wallpaper() {
 
 // ---------------------------------------------------------------- layout + drawing
 
-unsafe fn right_segs(st: &St) -> Vec<Seg> {
-    let icon = |kind, glyph: char| Seg { kind, pad: 6, parts: vec![part(F_ICON, glyph, ICON, 0)] };
-    let mut segs = Vec::new();
-    if let Some(s) = &st.stats {
-        segs.push(Seg { kind: Kind::Stats, pad: 12, parts: vec![part(F_TEXT, s.text.as_str(), 0xcccccc, 0)] });
+/// A text plugin (all but workspaces and taskbar) as one segment; None when it has nothing to show.
+unsafe fn seg(st: &St, id: &str) -> Option<Seg> {
+    let icon = |kind, glyph: char| Some(Seg { kind, pad: 6, parts: vec![part(F_ICON, glyph, ICON, 0)] });
+    match id {
+        "launcher" => icon(Kind::Launch, '\u{E71E}'),
+        "stats" => st.stats.as_ref().map(|s| Seg { kind: Kind::Stats, pad: 12, parts: vec![part(F_TEXT, s.text.as_str(), 0xcccccc, 0)] }),
+        "tray" => Some(Seg { kind: Kind::Tray, pad: 8, parts: vec![part(F_SMALL, '\u{E972}', ICON, 0)] }),
+        "wallpaper" => icon(Kind::Wall, '\u{E7AA}'),
+        "quota" => Some(Seg { kind: Kind::Quota, pad: 6, parts: quota_parts(st) }),
+        "battery" => battery_seg(st),
+        "volume" => icon(Kind::Volume, if st.muted { '\u{E74F}' } else { '\u{E995}' }),
+        "clock" => Some(Seg { kind: Kind::Clock, pad: 11, parts: vec![part(F_TEXT, clock_text(st), FG, 0)] }),
+        "control" => icon(Kind::Control, '\u{E712}'),
+        _ => None, // workspaces and taskbar draw themselves (place); unknown ids draw nothing
     }
-    segs.push(Seg { kind: Kind::Tray, pad: 8, parts: vec![part(F_SMALL, '\u{E972}', ICON, 0)] });
-    segs.push(icon(Kind::Wall, '\u{E7AA}'));
+}
 
+fn quota_parts(st: &St) -> Vec<Part> {
     let nb = "\u{A0}\u{A0}";
-    let parts = match quota_view(st.quota.as_ref(), now()) {
+    match quota_view(st.quota.as_ref(), now()) {
         None => {
             let mut p = vec![part(F_NERD, '\u{F0766}', MUTED, 0), part(F_TEXT, format!("{nb}-"), MUTED, 0)];
             if st.quota_alt { p.push(part(F_TEXT, format!("{nb}not connected - run claude in a terminal to log in"), FG, 0)) }
@@ -468,52 +493,63 @@ unsafe fn right_segs(st: &St) -> Vec<Seg> {
             }
             p
         }
-    };
-    segs.push(Seg { kind: Kind::Quota, pad: 6, parts });
-
-    let mut ps = SYSTEM_POWER_STATUS::default();
-    if GetSystemPowerStatus(&mut ps).is_ok() && ps.BatteryFlag & 128 == 0 && ps.BatteryLifePercent <= 100 {
-        let (pct, plugged) = (ps.BatteryLifePercent, ps.ACLineStatus == 1);
-        let (glyph, color) = match pct {
-            _ if plugged => ('\u{E83E}', ICON),
-            0..=10 => ('\u{E850}', 0xef4747),
-            11..=25 => ('\u{E852}', 0xf9c74f),
-            26..=75 => ('\u{E855}', ICON),
-            76..=95 => ('\u{E858}', ICON),
-            _ => ('\u{E83F}', ICON),
-        };
-        let mut label = format!("{pct}%");
-        if st.bat_alt {
-            label += " | ";
-            label += &match ps.BatteryLifeTime {
-                _ if plugged => "plugged in".to_string(),
-                u32::MAX => "-".to_string(),
-                secs => remaining(secs as i64),
-            };
-        }
-        segs.push(Seg { kind: Kind::Battery, pad: 6, parts: vec![part(F_ICON, glyph, color, 4), part(F_TEXT, label, FG, 0)] });
     }
+}
 
-    segs.push(icon(Kind::Volume, if st.muted { '\u{E74F}' } else { '\u{E995}' }));
-
-    let t = GetLocalTime();
-    let clock = if st.clock_alt {
-        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        format!("{}, {:02} {} {:02}:{:02}", DAYS[t.wDayOfWeek as usize % 7], t.wDay, MONTHS[(t.wMonth as usize + 11) % 12], t.wHour, t.wMinute)
-    } else {
-        format!("{:02}:{:02}", t.wHour, t.wMinute)
+unsafe fn battery_seg(st: &St) -> Option<Seg> {
+    let mut ps = SYSTEM_POWER_STATUS::default();
+    if GetSystemPowerStatus(&mut ps).is_err() || ps.BatteryFlag & 128 != 0 || ps.BatteryLifePercent > 100 { return None }
+    let (pct, plugged) = (ps.BatteryLifePercent, ps.ACLineStatus == 1);
+    let (glyph, color) = match pct {
+        _ if plugged => ('\u{E83E}', ICON),
+        0..=10 => ('\u{E850}', 0xef4747),
+        11..=25 => ('\u{E852}', 0xf9c74f),
+        26..=75 => ('\u{E855}', ICON),
+        76..=95 => ('\u{E858}', ICON),
+        _ => ('\u{E83F}', ICON),
     };
-    segs.push(Seg { kind: Kind::Clock, pad: 11, parts: vec![part(F_TEXT, clock, FG, 0)] });
-    segs.push(icon(Kind::Control, '\u{E712}'));
-    segs
+    let mut label = format!("{pct}%");
+    if st.bat_alt {
+        label += " | ";
+        label += &match ps.BatteryLifeTime {
+            _ if plugged => "plugged in".to_string(),
+            u32::MAX => "-".to_string(),
+            secs => remaining(secs as i64),
+        };
+    }
+    Some(Seg { kind: Kind::Battery, pad: 6, parts: vec![part(F_ICON, glyph, color, 4), part(F_TEXT, label, FG, 0)] })
+}
+
+/// "14:05" or "2:05 PM".
+fn hm(h: u16, m: u16, h24: bool) -> String {
+    if h24 { format!("{h:02}:{m:02}") } else { format!("{}:{m:02} {}", (h + 11) % 12 + 1, if h < 12 { "AM" } else { "PM" }) }
+}
+
+/// The time, with the date in front when the settings say so (middle click flips it).
+unsafe fn clock_text(st: &St) -> String {
+    let o = cfg().plugins.clock.clone();
+    let t = GetLocalTime();
+    let time = hm(t.wHour, t.wMinute, o.h24);
+    if st.clock_alt == o.date { return time }
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{}, {:02} {} {time}", DAYS[t.wDayOfWeek as usize % 7], t.wDay, MONTHS[(t.wMonth as usize + 11) % 12])
+}
+
+/// The plugin ids on each island, in order (a copy, so no settings lock is held while drawing).
+fn layout() -> (Vec<String>, Vec<String>) {
+    let s = cfg();
+    (s.left.clone(), s.right.clone())
 }
 
 /// Everything that can change between timer ticks, to skip repaints when nothing did.
 unsafe fn signature(st: &St) -> String {
     let mut s = format!("{:?}{:?}", st.ws, st.fg.0);
     for t in &st.tasks { s += &t.key }
-    for seg in right_segs(st) { for p in seg.parts { s += &p.text } }
+    let (left, right) = layout();
+    for id in left.iter().chain(&right) {
+        if let Some(seg) = seg(st, id) { for p in seg.parts { s += &p.text } }
+    }
     s
 }
 
@@ -640,52 +676,74 @@ fn cover(x: i32, y: i32, left_end: i32, right_start: i32, w: i32) -> u32 {
     (a.clamp(0.0, 1.0) * 255.0) as u32
 }
 
+/// Draw plugin `id` with its left edge at `x` and return where the next plugin starts.
+/// With `draw` false it only measures (nothing is drawn or recorded in `items`).
+unsafe fn place(st: &St, c: &mut Canvas, id: &str, x: i32, items: &mut Vec<Item>, draw: bool) -> i32 {
+    let dc = c.dc;
+    match id {
+        "workspaces" => {
+            let accent = cfg().accent();
+            let mut x = x + 6;
+            for i in 0..st.ws.0 {
+                let (dot, color) = if i == st.ws.1 { (32, accent) } else { (12, WS_IDLE) };
+                if draw {
+                    c.pill(x + 3, x + 3 + dot, 12, 24, 6.0, color);
+                    items.push(Item { x0: x, x1: x + dot + 6, kind: Kind::Ws(i) });
+                }
+                x += dot + 6;
+            }
+            x + 13 + 6
+        }
+        "taskbar" => {
+            let mut x = x;
+            for (i, t) in st.tasks.iter().enumerate() {
+                let active = t.wins.contains(&st.fg);
+                let width = if active { 50 } else { 34 };
+                x += 2;
+                if draw {
+                    if active || st.hover == Some(Kind::Task(i)) { c.pill(x, x + width, 5, 31, 12.0, PILL) }
+                    let _ = DrawIconEx(dc, x + (width - 16) / 2, 10, t.icon, 16, 16, 0, None, DI_NORMAL);
+                    items.push(Item { x0: x, x1: x + width, kind: Kind::Task(i) });
+                }
+                x += width + 2;
+            }
+            x
+        }
+        _ => {
+            let Some(seg) = seg(st, id) else { return x };
+            let width: i32 = 2 * seg.pad + seg.parts.iter().map(|p| text(dc, font(p.font), 0, &p.text, 0, false) + p.gap).sum::<i32>();
+            if draw {
+                if seg.kind == Kind::Stats { c.pill(x + 2, x + width - 2, 7, H - 7, 10.0, 0x0d0d0d) }
+                if st.hover == Some(seg.kind) { c.pill(x, x + width, 4, H - 4, 14.0, PILL) }
+                let mut cx = x + seg.pad;
+                for p in &seg.parts { cx += text(dc, font(p.font), cx, &p.text, p.color, true) + p.gap }
+                items.push(Item { x0: x, x1: x + width, kind: seg.kind });
+            }
+            x + width
+        }
+    }
+}
+
+/// Draw both islands' plugins: the left one from the screen edge rightwards, the right one from
+/// the other edge inwards. Returns the clickable items and where each island's flat part ends.
+unsafe fn islands(st: &St, c: &mut Canvas, left: &[String], right: &[String]) -> (Vec<Item>, i32, i32) {
+    let mut items = Vec::new();
+    let mut x = 0;
+    for id in left { x = place(st, c, id, x, &mut items, true) }
+    let left_end = if left.is_empty() { 0 } else { x + 6 + 12 };
+    let total: i32 = right.iter().map(|id| place(st, c, id, 0, &mut Vec::new(), false)).sum();
+    let mut x = c.w - total;
+    let right_start = if right.is_empty() { c.w } else { x - 12 };
+    for id in right { x = place(st, c, id, x, &mut items, true) }
+    (items, left_end, right_start)
+}
+
 unsafe fn paint(st: &mut St) {
     let w = st.w;
     if w <= 0 { return }
     let Some(mut c) = Canvas::new(w, H) else { return };
-    let dc = c.dc;
-    st.items.clear();
-    let hover = st.hover;
-
-    let draw_seg = |items: &mut Vec<Item>, c: &mut Canvas, seg: &Seg, x: i32| -> i32 {
-        let width: i32 = 2 * seg.pad + seg.parts.iter().map(|p| text(dc, font(p.font), 0, &p.text, 0, false) + p.gap).sum::<i32>();
-        if seg.kind == Kind::Stats { c.pill(x + 2, x + width - 2, 7, H - 7, 10.0, 0x0d0d0d) }
-        if hover == Some(seg.kind) { c.pill(x, x + width, 4, H - 4, 14.0, PILL) }
-        let mut cx = x + seg.pad;
-        for p in &seg.parts { cx += text(dc, font(p.font), cx, &p.text, p.color, true) + p.gap }
-        items.push(Item { x0: x, x1: x + width, kind: seg.kind });
-        x + width
-    };
-    let mut items = Vec::new();
-
-    // left island: launcher, komorebi workspaces, taskbar
-    let launch = Seg { kind: Kind::Launch, pad: 6, parts: vec![part(F_ICON, '\u{E71E}', ICON, 0)] };
-    let mut x = draw_seg(&mut items, &mut c, &launch, 0) + 6;
-    for i in 0..st.ws.0 {
-        let (dot, color) = if i == st.ws.1 { (32, ACCENT) } else { (12, WS_IDLE) };
-        c.pill(x + 3, x + 3 + dot, 12, 24, 6.0, color);
-        items.push(Item { x0: x, x1: x + dot + 6, kind: Kind::Ws(i) });
-        x += dot + 6;
-    }
-    x += 13 + 6;
-    for (i, t) in st.tasks.iter().enumerate() {
-        let active = t.wins.contains(&st.fg);
-        let width = if active { 50 } else { 34 };
-        x += 2;
-        if active || hover == Some(Kind::Task(i)) { c.pill(x, x + width, 5, 31, 12.0, PILL) }
-        let _ = DrawIconEx(dc, x + (width - 16) / 2, 10, t.icon, 16, 16, 0, None, DI_NORMAL);
-        items.push(Item { x0: x, x1: x + width, kind: Kind::Task(i) });
-        x += width + 2;
-    }
-    let left_end = x + 6 + 12;
-
-    // right island, laid out from the screen edge inwards
-    let segs = right_segs(st);
-    let total: i32 = segs.iter().map(|s| 2 * s.pad + s.parts.iter().map(|p| text(dc, font(p.font), 0, &p.text, 0, false) + p.gap).sum::<i32>()).sum();
-    let mut x = w - total;
-    let right_start = x - 12;
-    for seg in &segs { x = draw_seg(&mut items, &mut c, seg, x) }
+    let (left, right) = layout();
+    let (items, left_end, right_start) = islands(st, &mut c, &left, &right);
     st.items = items;
 
     // GDI leaves alpha at 0: stamp the bar shape into the alpha channel
@@ -975,7 +1033,7 @@ unsafe fn tray_icon(hwnd: HWND, add: bool) {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon;
-        for (d, c) in nid.szTip.iter_mut().zip("rbar - click to exit".encode_utf16()) { *d = c }
+        for (d, c) in nid.szTip.iter_mut().zip("rbar - click for settings or exit".encode_utf16()) { *d = c }
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         let _ = DestroyIcon(icon); // the tray keeps its own copy
     } else {
@@ -1013,7 +1071,12 @@ unsafe fn tick(st: &mut St) {
         st.vol = endpoint(eRender);
     }
     if let Some(m) = st.vol.as_ref().and_then(|v| v.GetMute().ok()) { st.muted = m.as_bool() }
-    if st.stats.is_some() { st.stats = Some(sample_stats(st.stats.as_ref())) }
+    if settings::reload_if_changed() {
+        register_hotkeys(st.hwnd);
+        st.sig.clear(); // order, accent or clock options may have changed: repaint
+        prefs::refresh();
+    }
+    st.stats = cfg().has("stats").then(|| sample_stats(st.stats.as_ref()));
     refresh_tasks(st);
     let sig = signature(st);
     if sig != st.sig {
@@ -1039,7 +1102,7 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
             toggle_tray(st.x + arrow, st.y + H + 6);
         }
         (Some(Wall), Left) => wall::toggle(),
-        (Some(Wall), Middle) => shell(WALL_DIR),
+        (Some(Wall), Middle) => shell(&cfg().plugins.wallpaper.dir.clone()),
         (Some(Wall), Right) => random_wallpaper(),
         (Some(Quota), Left) => st.quota_alt = !st.quota_alt,
         (Some(Quota), Right) => {
@@ -1066,8 +1129,24 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
     false
 }
 
+/// (Re)register the wallpaper picker (id 1) and search (id 2) hotkeys from the settings.
+/// An empty or unreadable one is left off.
+unsafe fn register_hotkeys(h: HWND) {
+    let s = cfg().plugins.clone();
+    for (id, key) in [(1, &s.wallpaper.hotkey), (2, &s.launcher.hotkey)] {
+        let _ = UnregisterHotKey(Some(h), id);
+        if let Some((mods, vk)) = settings::hotkey(key) {
+            let _ = RegisterHotKey(Some(h), id, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk);
+        }
+    }
+}
+
 unsafe fn menu(h: HWND) {
-    if pick(h, &[("Exit rbar".into(), false)]) == Some(0) { let _ = DestroyWindow(h); }
+    match pick(h, &[("Settings".into(), false), ("Exit rbar".into(), false)]) {
+        Some(0) => prefs::open(),
+        Some(1) => { let _ = DestroyWindow(h); }
+        _ => {}
+    }
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1121,6 +1200,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 });
             }
         }
+        WM_OPEN_SETTINGS => prefs::open(),
         WM_KOMOREBI => {
             with(|st| {
                 st.ws = (wp.0, lp.0 as usize);
@@ -1160,8 +1240,19 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 
 fn main() {
     unsafe {
-        if FindWindowW(w!("rbar"), None).is_ok_and(|h| !h.is_invalid()) { return } // already running
+        // `rbar --pick folder|file`: the settings window's path picker, in its own short-lived process
+        let args: Vec<String> = std::env::args().collect();
+        if args.get(1).is_some_and(|a| a == "--pick") { return prefs::pick_main(args.get(2).map_or("file", |s| s.as_str())) }
+        if let Ok(h) = FindWindowW(w!("rbar"), None).map_err(|_| ()).and_then(|h| if h.is_invalid() { Err(()) } else { Ok(h) }) {
+            // already running: `rbar --settings` opens its settings window
+            if args.get(1).is_some_and(|a| a == "--settings") {
+                let _ = AllowSetForegroundWindow(u32::MAX);
+                let _ = PostMessageW(Some(h), WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        settings::load();
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst, lpszClassName: w!("rbar"), hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(), ..zeroed() };
         RegisterClassW(&class);
@@ -1188,7 +1279,7 @@ fn main() {
         ST.with(|s| {
             *s.borrow_mut() = Some(St {
                 hwnd, x: 0, y: 0, w: 0, tasks: Vec::new(), fg: HWND::default(), ws: (0, 0), items: Vec::new(), hover: None,
-                quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, muted: false, vol: None, stats: std::path::Path::new(&stats_file()).exists().then(|| sample_stats(None)), ticks: 0, sig: String::new(),
+                quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, muted: false, vol: None, stats: None, ticks: 0, sig: String::new(),
             })
         });
         with(|st| {
@@ -1198,8 +1289,7 @@ fn main() {
         SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Relaxed);
         let _ = RegisterShellHookWindow(hwnd);
         SetTimer(Some(hwnd), 1, 2000, None);
-        let _ = RegisterHotKey(Some(hwnd), 1, MOD_ALT | MOD_NOREPEAT, 0x45);
-        let _ = RegisterHotKey(Some(hwnd), 2, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32);
+        register_hotkeys(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
         start_tray(inst);
@@ -1239,6 +1329,55 @@ mod tests {
             {"name":"main","size":{"left":0,"top":0,"right":1920,"bottom":1080},"workspaces":{"elements":[{},{},{}],"focused":2}}],"focused":1}}}"#;
         assert_eq!(parse_ws(&line.replace('\n', "")), Some((3, 2)));
         assert_eq!(parse_ws("not json"), None);
+    }
+
+    fn idle_bar() -> St {
+        St {
+            hwnd: HWND::default(), x: 0, y: 0, w: 1920, tasks: Vec::new(), fg: HWND::default(), ws: (3, 1), items: Vec::new(), hover: None,
+            quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, muted: false, vol: None, stats: None, ticks: 0, sig: String::new(),
+        }
+    }
+
+    /// Kinds of the clickable items, minus the battery (only there on machines that have one).
+    fn kinds(items: &[Item]) -> Vec<Kind> { items.iter().map(|i| i.kind).filter(|k| *k != Kind::Battery).collect() }
+
+    #[test]
+    fn default_layout_keeps_the_old_bar_order() {
+        let s = settings::Settings::default();
+        unsafe {
+            let mut c = Canvas::new(1920, H).unwrap();
+            let (items, left_end, right_start) = islands(&idle_bar(), &mut c, &s.left, &s.right);
+            use Kind::*;
+            assert_eq!(kinds(&items), [Launch, Ws(0), Ws(1), Ws(2), Tray, Wall, Quota, Volume, Clock, Control]);
+            assert_eq!(items[0].x0, 0);
+            assert_eq!(items.last().unwrap().x1, 1920); // right island ends at the screen edge
+            assert!(left_end < right_start);
+            assert_eq!(right_start, items.iter().find(|i| i.kind == Tray).unwrap().x0 - 12);
+        }
+    }
+
+    #[test]
+    fn layout_follows_the_settings() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        unsafe {
+            let mut c = Canvas::new(1920, H).unwrap();
+            let (items, left_end, right_start) = islands(&idle_bar(), &mut c, &[], &ids(&["clock", "launcher", "no-such-plugin", "tray"]));
+            assert_eq!(kinds(&items), [Kind::Clock, Kind::Launch, Kind::Tray]);
+            assert_eq!(left_end, 0); // empty island: nothing but the rail
+            assert!(items.windows(2).all(|w| w[0].x1 == w[1].x0)); // packed, no gaps
+            let (items, _, right_start2) = islands(&idle_bar(), &mut c, &ids(&["clock"]), &[]);
+            assert_eq!(kinds(&items), [Kind::Clock]);
+            assert_eq!(right_start2, 1920);
+            assert!(right_start < 1920);
+        }
+    }
+
+    #[test]
+    fn clock_formats() {
+        assert_eq!(hm(14, 5, true), "14:05");
+        assert_eq!(hm(14, 5, false), "2:05 PM");
+        assert_eq!(hm(0, 30, false), "12:30 AM");
+        assert_eq!(hm(12, 0, false), "12:00 PM");
     }
 
     #[test]
