@@ -4,7 +4,6 @@
 
 use super::*;
 use std::sync::Mutex;
-use windows::Win32::System::Registry::*;
 
 /// Every plugin: id, name in the window, Segoe Fluent Icons glyph. In their default order.
 pub(crate) const PLUGINS: [(&str, &str, char); 11] = [

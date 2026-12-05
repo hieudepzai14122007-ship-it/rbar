@@ -13,7 +13,7 @@ what order, by dragging them around in the settings window.
 | Plugin | On the bar | Click |
 |---|---|---|
 | Launcher | Search icon | Spotlight-style app search (also <kbd>Alt</kbd>+<kbd>Space</kbd>); middle click opens Windows search |
-| Workspaces | One dot per [komorebi](https://github.com/LGUG2Z/komorebi) workspace | Focus a workspace; wheel cycles them |
+| Workspaces | One dot per [komorebi](https://github.com/LGUG2Z/komorebi) workspace, or per Windows virtual desktop when komorebi isn't running | Switch to it; wheel moves to the previous / next one |
 | Taskbar | One icon per running app | Activate, cycle its windows, or minimise |
 | Sys stats | CPU, RAM, network speed | |
 | Tray | Arrow that opens the tray icons | The apps' own tray menus |
@@ -77,7 +77,9 @@ with Windows, turn on *Start with Windows* in the General tab.
 
 - The Claude quota plugin reads `%TEMP%\claude-quota.json`, which an external PowerShell script
   (the `quota.script` setting) refreshes once a minute.
-- Workspaces need komorebi running; rbar subscribes to it over a named pipe.
+- Workspaces follow komorebi while it runs (rbar subscribes to it over a named pipe) and Windows'
+  virtual desktops otherwise. Windows has no public API to switch desktops, so rbar presses
+  <kbd>Ctrl</kbd>+<kbd>Win</kbd>+<kbd>←</kbd>/<kbd>→</kbd> for you.
 - rbar is DPI-unaware and its sizes are fixed pixels, so it is sharpest at 100% display scaling.
 - The folder and file pickers in settings run as a short-lived `rbar --pick` process, so the
   shell's dialog libraries never load into the bar itself.

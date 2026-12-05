@@ -22,7 +22,7 @@ use windows::{
         Storage::FileSystem::*,
         System::{
             Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW, Pipes::*, Power::*,
-            SystemInformation::GetLocalTime, Threading::*,
+            Registry::*, SystemInformation::GetLocalTime, Threading::*,
         },
         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -87,7 +87,7 @@ struct St {
     w: i32,
     tasks: Vec<Task>,
     fg: HWND,
-    ws: (usize, usize), // komorebi (count, focused); count 0 = offline
+    ws: (usize, usize), // (count, focused) from komorebi while it runs, else Windows virtual desktops
     items: Vec<Item>,
     hover: Option<Kind>,
     quota: Option<Quota>,
@@ -231,8 +231,61 @@ fn komorebi_thread(hwnd: isize) {
         }
         KOMOREBI_UP.store(false, Relaxed);
         unsafe { let _ = DisconnectNamedPipe(pipe); }
-        post(0, 0);
+        let (count, focused) = win_desktops(); // back to Windows' desktops
+        post(count, focused);
     }
+}
+
+// ---------------------------------------------------------------- Windows virtual desktops
+
+const VDESKTOPS: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops");
+
+/// A binary value under VDESKTOPS; empty if missing.
+fn reg_bin(name: PCWSTR) -> Vec<u8> {
+    let mut buf = vec![0u8; 16 * 64];
+    let mut n = buf.len() as u32;
+    let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, VDESKTOPS, name, RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut n)) };
+    buf.truncate(if ok == ERROR_SUCCESS { n as usize } else { 0 });
+    buf
+}
+
+/// (count, current index) from Explorer's list of desktop GUIDs (16 bytes each) and the current one.
+fn desktop_index(ids: &[u8], cur: &[u8]) -> (usize, usize) {
+    match ids.len() / 16 {
+        0 => (1, 0), // no list until a second desktop is ever made
+        n => (n, ids.chunks(16).position(|id| id == cur).unwrap_or(0)),
+    }
+}
+fn win_desktops() -> (usize, usize) { desktop_index(&reg_bin(w!("VirtualDesktopIDs")), &reg_bin(w!("CurrentVirtualDesktop"))) }
+
+/// Post Windows' desktops to the bar whenever they change, unless komorebi owns the dots.
+// ponytail: polls (two registry reads, 4 times a second); Explorer writes these values without
+// raising registry change notifications, so RegNotifyChangeKeyValue never wakes up.
+fn desktops_thread(hwnd: isize) {
+    let mut last = None;
+    loop {
+        let now = (!KOMOREBI_UP.load(Relaxed)).then(win_desktops);
+        if let Some((count, focused)) = now.filter(|_| now != last) {
+            unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_KOMOREBI, WPARAM(count), LPARAM(focused as isize)); }
+        }
+        last = now;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Move `steps` desktops right (negative: left) with Ctrl+Win+arrow.
+// ponytail: Windows has no public API to switch desktops (the COM one changes every build),
+// so this types the shortcut; one press per step.
+unsafe fn shift_desktop(steps: isize) {
+    let arrow = if steps < 0 { VK_LEFT } else { VK_RIGHT };
+    let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..zeroed() } },
+    };
+    let mut inputs = vec![key(VK_LCONTROL, false), key(VK_LWIN, false)];
+    for _ in 0..steps.unsigned_abs() { inputs.extend([key(arrow, false), key(arrow, true)]) }
+    inputs.extend([key(VK_LWIN, true), key(VK_LCONTROL, true)]);
+    SendInput(&inputs, size_of::<INPUT>() as i32);
 }
 
 // ---------------------------------------------------------------- taskbar
@@ -246,7 +299,7 @@ unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> BOOL {
         return true.into();
     }
     let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-    let mut cloaked = 0u32; // set for windows on other komorebi workspaces and suspended UWP apps
+    let mut cloaked = 0u32; // set for windows on other workspaces or desktops, and suspended UWP apps
     let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4);
     let mut cls = [0u16; 64];
     let n = GetClassNameW(h, &mut cls) as usize;
@@ -1093,9 +1146,12 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
         // open the Windows equivalents here.
         (Some(Launch), Left) => search::toggle(),
         (Some(Launch), Middle) => combo(&[VK_LWIN, VK_S]), // Windows' own search
-        (Some(Ws(i)), Left) => komorebic(&["focus-workspace", &i.to_string()]),
-        (Some(Ws(_)), WheelUp) => komorebic(&["cycle-workspace", "previous"]),
-        (Some(Ws(_)), WheelDown) => komorebic(&["cycle-workspace", "next"]),
+        (Some(Ws(i)), Left) if KOMOREBI_UP.load(Relaxed) => komorebic(&["focus-workspace", &i.to_string()]),
+        (Some(Ws(_)), WheelUp) if KOMOREBI_UP.load(Relaxed) => komorebic(&["cycle-workspace", "previous"]),
+        (Some(Ws(_)), WheelDown) if KOMOREBI_UP.load(Relaxed) => komorebic(&["cycle-workspace", "next"]),
+        (Some(Ws(i)), Left) => shift_desktop(i as isize - st.ws.1 as isize),
+        (Some(Ws(_)), WheelUp) => shift_desktop(-1),
+        (Some(Ws(_)), WheelDown) => shift_desktop(1),
         (Some(Task(i)), Left) => activate(st, i),
         (Some(Tray), Left) => {
             let arrow = st.items.iter().find(|i| i.kind == Tray).map_or(st.w / 2, |i| (i.x0 + i.x1) / 2);
@@ -1295,6 +1351,7 @@ fn main() {
         start_tray(inst);
         let raw = hwnd.0 as isize;
         std::thread::spawn(move || komorebi_thread(raw));
+        std::thread::spawn(move || desktops_thread(raw));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1320,6 +1377,15 @@ mod tests {
         let (five, _, _) = quota_view(Some(&q), 9000).unwrap(); // 5-hour window has reset
         assert_eq!((five.glyph, five.text.as_str()), ('\u{F0766}', "0%"));
         assert!(quota_view(None, 0).is_none());
+    }
+
+    #[test]
+    fn windows_desktop_index() {
+        let (a, b, c) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+        let ids = [a, b, c].concat();
+        assert_eq!(desktop_index(&ids, &b), (3, 1));
+        assert_eq!(desktop_index(&ids, &[9; 16]), (3, 0)); // unknown current id
+        assert_eq!(desktop_index(&[], &[]), (1, 0)); // never had a second desktop
     }
 
     #[test]
