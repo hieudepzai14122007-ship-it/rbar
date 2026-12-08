@@ -7,11 +7,12 @@ use std::sync::Mutex;
 
 /// Every plugin: id, name in the window, Segoe Fluent Icons glyph. In their default order.
 /// Script plugins ("script:<name>", from settings.json) come on top of these.
-pub(crate) const PLUGINS: [(&str, &str, char); 12] = [
+pub(crate) const PLUGINS: [(&str, &str, char); 13] = [
     ("launcher", "Launcher", '\u{E71E}'),
     ("workspaces", "Workspaces", '\u{E7C4}'),
     ("taskbar", "Taskbar", '\u{E8A9}'),
     ("stats", "Sys stats", '\u{E9D9}'),
+    ("media", "Now playing", '\u{EC4F}'),
     ("lang", "Keyboard", '\u{E765}'),
     ("tray", "Tray", '\u{E972}'),
     ("wallpaper", "Wallpaper", '\u{E7AA}'),
@@ -454,6 +455,11 @@ unsafe fn options_panel(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits:
         "quota" => {
             let rc = path_field(k, y, "Usage script", &s.plugins.quota.script, hov(Hit::Opt(Opt::Script)));
             hits.push((rc, Hit::Opt(Opt::Script)));
+        }
+        "media" => {
+            label(dc, F_TEXT11, x0 + 16, y, "What's playing in any app (Spotify, browsers...).", MUTED, false);
+            label(dc, F_TEXT11, x0 + 16, y + 18, "Click: play / pause. Wheel: previous / next.", MUTED, false);
+            label(dc, F_TEXT11, x0 + 16, y + 36, "Middle click: the next app that's playing.", MUTED, false);
         }
         "lang" => {
             label(dc, F_TEXT11, x0 + 16, y, "Shows UniKey's V / E mode while UniKey runs,", MUTED, false);

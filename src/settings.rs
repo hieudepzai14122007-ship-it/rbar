@@ -51,7 +51,7 @@ impl Default for Settings {
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
         Settings {
             left: ids(&["launcher", "workspaces", "taskbar"]),
-            right: ids(&["lang", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"]),
+            right: ids(&["media", "lang", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"]),
             accent: "#4cc2ff".into(),
             plugins: Plugins::default(),
         }

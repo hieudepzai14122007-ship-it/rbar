@@ -10,7 +10,7 @@ use windows::{
 };
 
 pub(crate) const THUMB: i32 = 36; // YASB thumbnail_size
-pub(crate) const WM_MEDIA: u32 = WM_APP + 4; // posted to the panel when NOW changes
+pub(crate) const WM_MEDIA: u32 = WM_APP + 7; // posted to every window that asked, when NOW changes
 
 #[derive(Clone)]
 pub(crate) struct Now {
@@ -24,21 +24,25 @@ pub(crate) struct Now {
 pub(crate) enum Cmd { Refresh, Switch(i32), Prev, Toggle, Next }
 
 static TX: Mutex<Option<mpsc::Sender<Cmd>>> = Mutex::new(None);
+static WATCH: Mutex<Vec<isize>> = Mutex::new(Vec::new()); // the bar and the panel, once they've asked
 pub(crate) static NOW: Mutex<Option<Now>> = Mutex::new(None);
 
-/// Queue a command; the result arrives as WM_MEDIA on `notify`. Starts the thread on first use.
+/// Queue a command; the result arrives as WM_MEDIA on `notify` (and every window that asked
+/// before). Starts the thread on first use.
 pub(crate) fn send(cmd: Cmd, notify: HWND) {
+    if let Ok(mut w) = WATCH.lock() {
+        if !w.contains(&(notify.0 as isize)) { w.push(notify.0 as isize) }
+    }
     let Ok(mut tx) = TX.lock() else { return };
     if tx.is_none() {
         let (t, r) = mpsc::channel();
-        let h = notify.0 as isize;
-        std::thread::spawn(move || worker(r, h));
+        std::thread::spawn(move || worker(r));
         *tx = Some(t);
     }
     if let Some(t) = tx.as_ref() { let _ = t.send(cmd); }
 }
 
-fn worker(rx: mpsc::Receiver<Cmd>, notify: isize) {
+fn worker(rx: mpsc::Receiver<Cmd>) {
     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
     let Ok(mgr) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|a| a.join()) else { return };
     let mut picked: Option<String> = None; // app the user scrolled to; None = Windows' choice
@@ -66,7 +70,8 @@ fn worker(rx: mpsc::Receiver<Cmd>, notify: isize) {
         }
         let now = s.and_then(|s| read(s, &id(s), &mut art_key, &mut art));
         if let Ok(mut n) = NOW.lock() { *n = now; }
-        unsafe { let _ = PostMessageW(Some(HWND(notify as *mut c_void)), WM_MEDIA, WPARAM(0), LPARAM(0)); }
+        let watch = WATCH.lock().map(|w| w.clone()).unwrap_or_default();
+        for h in watch { unsafe { let _ = PostMessageW(Some(HWND(h as *mut c_void)), WM_MEDIA, WPARAM(0), LPARAM(0)); } }
     }
 }
 
