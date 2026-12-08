@@ -16,6 +16,7 @@ what order, by dragging them around in the settings window.
 | Workspaces | One dot per [komorebi](https://github.com/LGUG2Z/komorebi) workspace, or per Windows virtual desktop when komorebi isn't running | Switch to it; wheel moves to the previous / next one |
 | Taskbar | One icon per running app | Activate, cycle its windows, or minimise |
 | Sys stats | CPU, RAM, network speed | |
+| Now playing | Title and artist of what's playing in any app | Play / pause; wheel skips tracks; middle click moves to the next app playing |
 | Keyboard | `VI` / `EN`: [UniKey](https://www.unikey.org)'s mode while it runs, else the focused window's keyboard layout | Flips UniKey's mode, or Win+Space |
 | Tray | Arrow that opens the tray icons | The apps' own tray menus |
 | Wallpaper | Picture icon | Wallpaper gallery (also <kbd>Alt</kbd>+<kbd>E</kbd>); right click picks a random one |
@@ -47,7 +48,7 @@ needs what you want to change:
 ```json
 {
   "left": ["launcher", "workspaces", "taskbar"],
-  "right": ["stats", "lang", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"],
+  "right": ["stats", "media", "lang", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"],
   "accent": "#4cc2ff",
   "plugins": {
     "launcher":  { "hotkey": "Alt+Space" },

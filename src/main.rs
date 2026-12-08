@@ -74,7 +74,7 @@ mod wall;
 use settings::cfg;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind { Launch, Ws(usize), Task(usize), Stats, Lang, Tray, Wall, Quota, Battery, Volume, Clock, Control, Script(usize) }
+enum Kind { Launch, Ws(usize), Task(usize), Stats, Media, Lang, Tray, Wall, Quota, Battery, Volume, Clock, Control, Script(usize) }
 #[derive(Clone, Copy)]
 enum Btn { Left, Middle, Right, WheelUp, WheelDown }
 
@@ -101,6 +101,7 @@ struct St {
     muted: bool,
     vol: Option<IAudioEndpointVolume>,
     stats: Option<Stats>, // CPU / RAM / network readout, while the "stats" plugin is on the bar
+    media: Option<media::Now>, // what's playing, while the "media" plugin is on the bar
     ticks: u32,
     sig: String,
 }
@@ -134,12 +135,16 @@ fn sh(cmd: &str) -> Command {
     c
 }
 
+/// `s` cut to `n` characters, the last one an ellipsis when it was longer.
+fn fit(s: &str, n: usize) -> String {
+    if s.chars().count() > n { s.chars().take(n - 1).chain(Some('\u{2026}')).collect() } else { s.into() }
+}
+
 /// The first non-empty line a script printed, cut to fit the bar.
 // ponytail: decoded as UTF-8; console apps that print in the OEM code page lose accents (chcp 65001 fixes it)
 fn first_line(out: &[u8]) -> String {
     let text = String::from_utf8_lossy(out);
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    if line.chars().count() > 60 { line.chars().take(59).chain(Some('\u{2026}')).collect() } else { line.into() }
+    fit(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""), 60)
 }
 
 /// Start each script on the bar whose interval is up, one run at a time each. A finished run
@@ -177,6 +182,16 @@ fn click_script(i: usize, bar: isize) {
     } else {
         let _ = sh(&click).spawn();
     }
+}
+
+// ---------------------------------------------------------------- now playing
+
+/// A note (accent while playing) and "Title - Artist"; nothing when no app has a media session.
+fn media_seg(st: &St) -> Option<Seg> {
+    let n = st.media.as_ref()?;
+    let text = if n.artist == "Unknown Artist" { n.title.clone() } else { format!("{} \u{2013} {}", n.title, n.artist) };
+    let (glyph, color) = if n.playing { (cfg().accent(), FG) } else { (MUTED, MUTED) };
+    Some(Seg { kind: Kind::Media, pad: 10, parts: vec![part(F_ICON, '\u{EC4F}', glyph, 8), part(F_TEXT, fit(&text, 45), color, 0)] })
 }
 
 // ---------------------------------------------------------------- keyboard / UniKey
@@ -617,6 +632,7 @@ unsafe fn seg(st: &St, id: &str) -> Option<Seg> {
     match id {
         "launcher" => icon(Kind::Launch, '\u{E71E}'),
         "lang" => lang_seg(st),
+        "media" => media_seg(st),
         "stats" => st.stats.as_ref().map(|s| Seg { kind: Kind::Stats, pad: 12, parts: vec![part(F_TEXT, s.text.as_str(), 0xcccccc, 0)] }),
         "tray" => Some(Seg { kind: Kind::Tray, pad: 8, parts: vec![part(F_SMALL, '\u{E972}', ICON, 0)] }),
         "wallpaper" => icon(Kind::Wall, '\u{E7AA}'),
@@ -1243,7 +1259,14 @@ unsafe fn tick(st: &mut St) {
     }
     st.stats = cfg().has("stats").then(|| sample_stats(st.stats.as_ref()));
     run_due_scripts(st.hwnd.0 as isize);
+    // ponytail: polls the media sessions every tick; subscribe to their change events if it ever shows in CPU
+    if cfg().has("media") { media::send(media::Cmd::Refresh, st.hwnd) } else { st.media = None }
     refresh_tasks(st);
+    repaint_if_changed(st);
+}
+
+/// Paint, unless nothing on the bar changed since the last paint.
+unsafe fn repaint_if_changed(st: &mut St) {
     let sig = signature(st);
     if sig != st.sig {
         st.sig = sig;
@@ -1292,6 +1315,10 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
         (Some(Clock), Middle) => st.clock_alt = !st.clock_alt,
         (Some(Control), Left) => cc::toggle(st.x + st.w - 8, st.y + H + 8),
         (Some(Lang), Left) => switch_lang(),
+        (Some(Media), Left) => media::send(media::Cmd::Toggle, st.hwnd),
+        (Some(Media), Middle) => media::send(media::Cmd::Switch(1), st.hwnd),
+        (Some(Media), WheelUp) => media::send(media::Cmd::Prev, st.hwnd),
+        (Some(Media), WheelDown) => media::send(media::Cmd::Next, st.hwnd),
         (Some(Script(i)), Left) => click_script(i, st.hwnd.0 as isize),
         (_, Right) => return true,
         _ => return false,
@@ -1373,6 +1400,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_OPEN_SETTINGS => prefs::open(),
         WM_SCRIPT_DONE => { with(|st| paint(st)); }
+        media::WM_MEDIA => {
+            with(|st| {
+                st.media = if cfg().has("media") { media::NOW.lock().ok().and_then(|n| n.clone()) } else { None };
+                repaint_if_changed(st);
+            });
+        }
         WM_KOMOREBI => {
             with(|st| {
                 st.ws = (wp.0, lp.0 as usize);
@@ -1451,7 +1484,7 @@ fn main() {
         ST.with(|s| {
             *s.borrow_mut() = Some(St {
                 hwnd, x: 0, y: 0, w: 0, tasks: Vec::new(), fg: HWND::default(), ws: (0, 0), items: Vec::new(), hover: None,
-                quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, muted: false, vol: None, stats: None, ticks: 0, sig: String::new(),
+                quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, muted: false, vol: None, stats: None, media: None, ticks: 0, sig: String::new(),
             })
         });
         with(|st| {
@@ -1516,7 +1549,7 @@ mod tests {
     fn idle_bar() -> St {
         St {
             hwnd: HWND::default(), x: 0, y: 0, w: 1920, tasks: Vec::new(), fg: HWND::default(), ws: (3, 1), items: Vec::new(), hover: None,
-            quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, muted: false, vol: None, stats: None, ticks: 0, sig: String::new(),
+            quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, muted: false, vol: None, stats: None, media: None, ticks: 0, sig: String::new(),
         }
     }
 
@@ -1564,6 +1597,18 @@ mod tests {
         assert_eq!(unikey_mode("Click to turn off Vietnamese mode"), Some(true));
         assert_eq!(unikey_mode("Click to turn on Vietnamese mode"), Some(false));
         assert_eq!(unikey_mode("Volume: 40%"), None);
+        assert_eq!(fit("abc", 3), "abc");
+        assert_eq!(fit("abcd", 3), "ab\u{2026}");
+    }
+
+    #[test]
+    fn media_segment() {
+        let mut st = idle_bar();
+        assert!(media_seg(&st).is_none()); // nothing playing: hidden
+        st.media = Some(media::Now { title: "Song".into(), artist: "Band".into(), playing: true, can: [true; 3], thumb: None });
+        assert_eq!(media_seg(&st).unwrap().parts[1].text, "Song \u{2013} Band");
+        st.media.as_mut().unwrap().artist = "Unknown Artist".into();
+        assert_eq!(media_seg(&st).unwrap().parts[1].text, "Song");
     }
 
     #[test]
