@@ -12,6 +12,7 @@ windows-core = "0.62" # the COM interface macro in cc.rs expands to windows_core
 version = "0.62"
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",

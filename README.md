@@ -16,6 +16,7 @@ what order, by dragging them around in the settings window.
 | Workspaces | One dot per [komorebi](https://github.com/LGUG2Z/komorebi) workspace, or per Windows virtual desktop when komorebi isn't running | Switch to it; wheel moves to the previous / next one |
 | Taskbar | One icon per running app | Activate, cycle its windows, or minimise |
 | Sys stats | CPU, RAM, network speed | |
+| Keyboard | `VI` / `EN`: [UniKey](https://www.unikey.org)'s mode while it runs, else the focused window's keyboard layout | Flips UniKey's mode, or Win+Space |
 | Tray | Arrow that opens the tray icons | The apps' own tray menus |
 | Wallpaper | Picture icon | Wallpaper gallery (also <kbd>Alt</kbd>+<kbd>E</kbd>); right click picks a random one |
 | Claude quota | 5-hour and 7-day usage pies | Shows reset times; right click refreshes |
@@ -23,6 +24,7 @@ what order, by dragging them around in the settings window.
 | Volume | Speaker icon | Volume panel with per-app sliders; right click mutes, wheel changes volume |
 | Clock | Time, optionally the date | Opens the notification center; middle click flips the date |
 | Control center | `...` | Quick toggles, volume / mic / brightness sliders, power plan, media controls |
+| Scripts | The first line a command of yours prints | Runs your click command, or the script again |
 
 ## Settings
 
@@ -45,7 +47,7 @@ needs what you want to change:
 ```json
 {
   "left": ["launcher", "workspaces", "taskbar"],
-  "right": ["stats", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"],
+  "right": ["stats", "lang", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"],
   "accent": "#4cc2ff",
   "plugins": {
     "launcher":  { "hotkey": "Alt+Space" },
@@ -55,6 +57,22 @@ needs what you want to change:
   }
 }
 ```
+
+### Script plugins
+
+Any command can be a plugin. Add it under `plugins.scripts`, then drag `script:<name>` onto an
+island (it waits in *Available*). rbar runs `cmd` through `cmd.exe` every `every` seconds (default
+60) and shows the first non-empty line it prints; nothing printed hides the plugin. A left click runs
+`click`, or runs `cmd` again when there is no `click`.
+
+```json
+"scripts": {
+  "weather": { "cmd": "curl -s wttr.in/Hanoi?format=%t", "every": 900, "click": "start https://wttr.in/Hanoi" },
+  "ip":      { "cmd": "powershell -NoProfile -Command (irm ifconfig.me)", "every": 3600 }
+}
+```
+
+Output is read as UTF-8: for accented text from a console tool, start the command with `chcp 65001>nul &`.
 
 Hotkeys are written like `Alt+E`, `Ctrl+Shift+F5` or `Win+Space`; an empty string turns one off.
 

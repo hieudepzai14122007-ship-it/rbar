@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{LazyLock, Mutex, RwLock, RwLockReadGuard},
     time::SystemTime,
@@ -24,6 +25,8 @@ pub(crate) struct Plugins {
     pub wallpaper: Wallpaper,
     pub quota: Quota,
     pub clock: Clock,
+    /// Script plugins by name; on the bar as "script:<name>".
+    pub scripts: BTreeMap<String, Script>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -38,13 +41,17 @@ pub(crate) struct Quota { pub script: String }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub(crate) struct Clock { pub h24: bool, pub date: bool }
+/// Runs `cmd` every `every` seconds and shows the first line it prints; a click runs `click`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub(crate) struct Script { pub cmd: String, pub every: u64, pub click: String }
 
 impl Default for Settings {
     fn default() -> Self {
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
         Settings {
             left: ids(&["launcher", "workspaces", "taskbar"]),
-            right: ids(&["tray", "wallpaper", "quota", "battery", "volume", "clock", "control"]),
+            right: ids(&["lang", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"]),
             accent: "#4cc2ff".into(),
             plugins: Plugins::default(),
         }
@@ -57,6 +64,7 @@ impl Default for Plugins {
             wallpaper: Wallpaper { dir: r"C:\Users\admin\OneDrive\Pictures\Smol Folder".into(), hotkey: "Alt+E".into() },
             quota: Quota { script: r"C:\Tools\claude-quota\fetch-usage.ps1".into() },
             clock: Clock::default(),
+            scripts: BTreeMap::new(),
         }
     }
 }
@@ -64,6 +72,7 @@ impl Default for Launcher { fn default() -> Self { Plugins::default().launcher }
 impl Default for Wallpaper { fn default() -> Self { Plugins::default().wallpaper } }
 impl Default for Quota { fn default() -> Self { Plugins::default().quota } }
 impl Default for Clock { fn default() -> Self { Clock { h24: true, date: false } } }
+impl Default for Script { fn default() -> Self { Script { cmd: String::new(), every: 60, click: String::new() } } }
 
 impl Settings {
     pub fn has(&self, id: &str) -> bool { self.left.iter().chain(&self.right).any(|p| p == id) }
@@ -168,6 +177,8 @@ mod tests {
         assert_eq!(s.plugins.wallpaper, Wallpaper::default()); // sibling plugin untouched
         assert_eq!(s.left, Settings::default().left);
         assert_eq!(parse("not json"), Settings::default());
+        let s = parse(r#"{"plugins":{"scripts":{"w":{"cmd":"echo hi"}}}}"#);
+        assert_eq!(s.plugins.scripts["w"], Script { cmd: "echo hi".into(), every: 60, click: String::new() });
     }
 
     #[test]

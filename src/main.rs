@@ -10,13 +10,15 @@ use std::{
     mem::{size_of, zeroed, ManuallyDrop},
     os::windows::{io::FromRawHandle, process::CommandExt},
     process::Command,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    collections::BTreeMap,
+    sync::{atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed}, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::{
     core::*,
     Win32::{
         Foundation::*,
+        Globalization::LCIDToLocaleName,
         Graphics::{Dwm::*, Gdi::*},
         Media::Audio::{Endpoints::IAudioEndpointVolume, *},
         Storage::FileSystem::*,
@@ -55,6 +57,7 @@ fn font(i: usize) -> HFONT { HFONT(FONTS.get().map_or(0, |f| f[i]) as *mut c_voi
 const WM_APPBAR: u32 = WM_APP + 1;
 const WM_KOMOREBI: u32 = WM_APP + 2;
 const WM_OPEN_SETTINGS: u32 = WM_APP + 4;
+const WM_SCRIPT_DONE: u32 = WM_APP + 6;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 static SHELLHOOK: AtomicU32 = AtomicU32::new(0);
@@ -71,7 +74,7 @@ mod wall;
 use settings::cfg;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind { Launch, Ws(usize), Task(usize), Stats, Tray, Wall, Quota, Battery, Volume, Clock, Control }
+enum Kind { Launch, Ws(usize), Task(usize), Stats, Lang, Tray, Wall, Quota, Battery, Volume, Clock, Control, Script(usize) }
 #[derive(Clone, Copy)]
 enum Btn { Left, Middle, Right, WheelUp, WheelDown }
 
@@ -115,6 +118,105 @@ fn cref(rgb: u32) -> COLORREF { COLORREF((rgb & 0xff) << 16 | rgb & 0xff00 | rgb
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
 fn part(font: usize, text: impl Into<String>, color: u32, gap: i32) -> Part {
     Part { font, text: text.into(), color, gap }
+}
+
+// ---------------------------------------------------------------- script plugins
+
+/// A script plugin's last output, and when its current or last run started.
+struct Run { text: String, started: Option<Instant>, busy: bool }
+static RUNS: Mutex<BTreeMap<String, Run>> = Mutex::new(BTreeMap::new());
+fn runs() -> std::sync::MutexGuard<'static, BTreeMap<String, Run>> { RUNS.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// `cmd` through cmd.exe, as typed (/S strips just the outer quotes we add), with no console window.
+fn sh(cmd: &str) -> Command {
+    let mut c = Command::new("cmd.exe");
+    c.raw_arg(format!("/S /C \"{cmd}\"")).creation_flags(NO_WINDOW);
+    c
+}
+
+/// The first non-empty line a script printed, cut to fit the bar.
+// ponytail: decoded as UTF-8; console apps that print in the OEM code page lose accents (chcp 65001 fixes it)
+fn first_line(out: &[u8]) -> String {
+    let text = String::from_utf8_lossy(out);
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() > 60 { line.chars().take(59).chain(Some('\u{2026}')).collect() } else { line.into() }
+}
+
+/// Start each script on the bar whose interval is up, one run at a time each. A finished run
+/// posts WM_SCRIPT_DONE to the bar (`bar`, an HWND as isize) so the new text shows at once.
+// ponytail: no timeout, a script that hangs just never updates; kill it after N s if that bites
+fn run_due_scripts(bar: isize) {
+    let s = cfg();
+    let mut all = runs();
+    for name in s.left.iter().chain(&s.right).filter_map(|id| id.strip_prefix("script:")) {
+        let Some(sc) = s.plugins.scripts.get(name) else { continue };
+        let r = all.entry(name.into()).or_insert(Run { text: String::new(), started: None, busy: false });
+        if r.busy || r.started.is_some_and(|t| t.elapsed().as_secs() < sc.every.max(1)) { continue }
+        (r.busy, r.started) = (true, Some(Instant::now()));
+        let (name, cmd) = (name.to_string(), sc.cmd.clone());
+        std::thread::spawn(move || {
+            let text = sh(&cmd).output().map_or_else(|e| format!("error: {e}"), |o| first_line(&o.stdout));
+            if let Some(r) = runs().get_mut(&name) { (r.text, r.busy) = (text, false) }
+            unsafe { let _ = PostMessageW(Some(HWND(bar as *mut c_void)), WM_SCRIPT_DONE, WPARAM(0), LPARAM(0)); }
+        });
+    }
+}
+
+fn script_seg(name: &str) -> Option<Seg> {
+    let i = cfg().plugins.scripts.keys().position(|k| k == name)?;
+    let text = runs().get(name).map(|r| r.text.clone()).filter(|t| !t.is_empty())?;
+    Some(Seg { kind: Kind::Script(i), pad: 10, parts: vec![part(F_TEXT, text, FG, 0)] })
+}
+
+/// Left click on script plugin `i`: run its `click` command, or run the script again now if it has none.
+fn click_script(i: usize, bar: isize) {
+    let Some((name, click)) = cfg().plugins.scripts.iter().nth(i).map(|(n, s)| (n.clone(), s.click.clone())) else { return };
+    if click.is_empty() {
+        if let Some(r) = runs().get_mut(&name) { r.started = None }
+        run_due_scripts(bar);
+    } else {
+        let _ = sh(&click).spawn();
+    }
+}
+
+// ---------------------------------------------------------------- keyboard / UniKey
+
+// UniKey's tray icon, learned from its tray messages: its window (0 until seen) and whether
+// Vietnamese mode is on. Its tooltip reads "Click to turn off Vietnamese mode" while it is.
+static UNIKEY: AtomicIsize = AtomicIsize::new(0);
+static UNIKEY_VI: AtomicBool = AtomicBool::new(false);
+
+/// Some(true / false) for a UniKey tray tooltip in Vietnamese / English mode, None for any other icon.
+fn unikey_mode(tip: &str) -> Option<bool> { tip.contains("Vietnamese mode").then(|| tip.contains("turn off")) }
+
+/// "VI" / "EN" from UniKey while it runs, else the language of the focused window's keyboard layout.
+unsafe fn lang_seg(st: &St) -> Option<Seg> {
+    let uk = HWND(UNIKEY.load(Relaxed) as *mut c_void);
+    let (code, on) = if !uk.is_invalid() && IsWindow(Some(uk)).as_bool() {
+        let vi = UNIKEY_VI.load(Relaxed);
+        ((if vi { "VI" } else { "EN" }).to_string(), vi)
+    } else {
+        let hkl = GetKeyboardLayout(GetWindowThreadProcessId(st.fg, None));
+        let mut buf = [0u16; 85];
+        let n = LCIDToLocaleName(hkl.0 as u32 & 0xffff, Some(&mut buf), 0);
+        let name = String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]);
+        (name.split('-').next().unwrap_or("").to_uppercase(), false)
+    };
+    if code.is_empty() { return None }
+    Some(Seg { kind: Kind::Lang, pad: 9, parts: vec![part(F_TEXT, code, if on { cfg().accent() } else { FG }, 0)] })
+}
+
+/// Left click on the keyboard plugin: click UniKey's tray icon (which flips V / E), or Win+Space.
+unsafe fn switch_lang() {
+    let uk = HWND(UNIKEY.load(Relaxed) as *mut c_void);
+    let icon = if uk.is_invalid() { None } else { tray(|t| t.shown().position(|i| i.hwnd == uk)).flatten() };
+    match icon {
+        Some(i) => {
+            tray_click(i, WM_LBUTTONDOWN);
+            tray_click(i, WM_LBUTTONUP);
+        }
+        None => combo(&[VK_LWIN, VK_SPACE]),
+    }
 }
 
 // ---------------------------------------------------------------- claude quota
@@ -514,6 +616,7 @@ unsafe fn seg(st: &St, id: &str) -> Option<Seg> {
     let icon = |kind, glyph: char| Some(Seg { kind, pad: 6, parts: vec![part(F_ICON, glyph, ICON, 0)] });
     match id {
         "launcher" => icon(Kind::Launch, '\u{E71E}'),
+        "lang" => lang_seg(st),
         "stats" => st.stats.as_ref().map(|s| Seg { kind: Kind::Stats, pad: 12, parts: vec![part(F_TEXT, s.text.as_str(), 0xcccccc, 0)] }),
         "tray" => Some(Seg { kind: Kind::Tray, pad: 8, parts: vec![part(F_SMALL, '\u{E972}', ICON, 0)] }),
         "wallpaper" => icon(Kind::Wall, '\u{E7AA}'),
@@ -522,6 +625,7 @@ unsafe fn seg(st: &St, id: &str) -> Option<Seg> {
         "volume" => icon(Kind::Volume, if st.muted { '\u{E74F}' } else { '\u{E995}' }),
         "clock" => Some(Seg { kind: Kind::Clock, pad: 11, parts: vec![part(F_TEXT, clock_text(st), FG, 0)] }),
         "control" => icon(Kind::Control, '\u{E712}'),
+        _ if id.starts_with("script:") => script_seg(&id[7..]),
         _ => None, // workspaces and taskbar draw themselves (place); unknown ids draw nothing
     }
 }
@@ -894,12 +998,20 @@ unsafe fn on_tray_msg(m: &TrayMsg) {
                     i.icon = copy;
                 }
             }
+            if d.flags & NIF_TIP.0 != 0 {
+                let tip = String::from_utf16_lossy(&d.tip[..d.tip.iter().position(|&c| c == 0).unwrap_or(128)]);
+                if let Some(vi) = unikey_mode(&tip) {
+                    UNIKEY.store(i.hwnd.0 as isize, Relaxed);
+                    UNIKEY_VI.store(vi, Relaxed);
+                }
+            }
             if d.flags & NIF_STATE.0 != 0 && d.state_mask & NIS_HIDDEN.0 != 0 { i.hidden = d.state & NIS_HIDDEN.0 != 0 }
             if m.kind == NIM_SETVERSION.0 { i.version = d.version }
         }
         IsWindowVisible(t.popup).as_bool()
     });
     if visible == Some(true) { tray(|t| paint_tray(t)); }
+    with(|st| paint(st)); // the keyboard plugin may show UniKey's new mode
 }
 
 unsafe extern "system" fn spy_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1130,6 +1242,7 @@ unsafe fn tick(st: &mut St) {
         prefs::refresh();
     }
     st.stats = cfg().has("stats").then(|| sample_stats(st.stats.as_ref()));
+    run_due_scripts(st.hwnd.0 as isize);
     refresh_tasks(st);
     let sig = signature(st);
     if sig != st.sig {
@@ -1178,6 +1291,8 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
         (Some(Clock), Left) => shell("ms-actioncenter:"),
         (Some(Clock), Middle) => st.clock_alt = !st.clock_alt,
         (Some(Control), Left) => cc::toggle(st.x + st.w - 8, st.y + H + 8),
+        (Some(Lang), Left) => switch_lang(),
+        (Some(Script(i)), Left) => click_script(i, st.hwnd.0 as isize),
         (_, Right) => return true,
         _ => return false,
     }
@@ -1257,6 +1372,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_OPEN_SETTINGS => prefs::open(),
+        WM_SCRIPT_DONE => { with(|st| paint(st)); }
         WM_KOMOREBI => {
             with(|st| {
                 st.ws = (wp.0, lp.0 as usize);
@@ -1282,8 +1398,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 paint(st);
             });
         }
-        // created / destroyed / activated / replaced (title-change spam is ignored)
-        _ if msg == SHELLHOOK.load(Relaxed) && matches!(wp.0 & 0x7fff, 1 | 2 | 4 | 13) => {
+        // created / destroyed / activated / keyboard layout / replaced (title-change spam is ignored)
+        _ if msg == SHELLHOOK.load(Relaxed) && matches!(wp.0 & 0x7fff, 1 | 2 | 4 | 8 | 13) => {
             with(|st| {
                 refresh_tasks(st);
                 paint(st);
@@ -1414,11 +1530,11 @@ mod tests {
             let mut c = Canvas::new(1920, H).unwrap();
             let (items, left_end, right_start) = islands(&idle_bar(), &mut c, &s.left, &s.right);
             use Kind::*;
-            assert_eq!(kinds(&items), [Launch, Ws(0), Ws(1), Ws(2), Tray, Wall, Quota, Volume, Clock, Control]);
+            assert_eq!(kinds(&items), [Launch, Ws(0), Ws(1), Ws(2), Lang, Tray, Wall, Quota, Volume, Clock, Control]);
             assert_eq!(items[0].x0, 0);
             assert_eq!(items.last().unwrap().x1, 1920); // right island ends at the screen edge
             assert!(left_end < right_start);
-            assert_eq!(right_start, items.iter().find(|i| i.kind == Tray).unwrap().x0 - 12);
+            assert_eq!(right_start, items.iter().find(|i| i.kind == Lang).unwrap().x0 - 12);
         }
     }
 
@@ -1436,6 +1552,18 @@ mod tests {
             assert_eq!(right_start2, 1920);
             assert!(right_start < 1920);
         }
+    }
+
+    #[test]
+    fn script_output_and_unikey_tips() {
+        assert_eq!(first_line(b"\r\n  \r\n 21\xc2\xb0C  \r\nmore\r\n"), "21\u{b0}C");
+        assert_eq!(first_line(b""), "");
+        assert_eq!(first_line("x".repeat(80).as_bytes()).chars().count(), 60);
+        assert_eq!(sh("echo hi there").output().map(|o| first_line(&o.stdout)).unwrap(), "hi there");
+        assert_eq!(sh(r#""C:\Windows\System32\where.exe" "cmd.exe""#).output().map(|o| first_line(&o.stdout).to_lowercase()).unwrap(), r"c:\windows\system32\cmd.exe");
+        assert_eq!(unikey_mode("Click to turn off Vietnamese mode"), Some(true));
+        assert_eq!(unikey_mode("Click to turn on Vietnamese mode"), Some(false));
+        assert_eq!(unikey_mode("Volume: 40%"), None);
     }
 
     #[test]

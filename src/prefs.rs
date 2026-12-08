@@ -6,11 +6,13 @@ use super::*;
 use std::sync::Mutex;
 
 /// Every plugin: id, name in the window, Segoe Fluent Icons glyph. In their default order.
-pub(crate) const PLUGINS: [(&str, &str, char); 11] = [
+/// Script plugins ("script:<name>", from settings.json) come on top of these.
+pub(crate) const PLUGINS: [(&str, &str, char); 12] = [
     ("launcher", "Launcher", '\u{E71E}'),
     ("workspaces", "Workspaces", '\u{E7C4}'),
     ("taskbar", "Taskbar", '\u{E8A9}'),
     ("stats", "Sys stats", '\u{E9D9}'),
+    ("lang", "Keyboard", '\u{E765}'),
     ("tray", "Tray", '\u{E972}'),
     ("wallpaper", "Wallpaper", '\u{E7AA}'),
     ("quota", "Claude quota", '\u{EC4A}'),
@@ -78,8 +80,14 @@ fn prefs<T>(f: impl FnOnce(&mut Prefs) -> T) -> Option<T> {
 
 // ---------------------------------------------------------------- pure helpers
 
-fn info(id: &str) -> (&'static str, char) {
-    PLUGINS.iter().find(|p| p.0 == id).map_or(("Unknown", '\u{E9CE}'), |p| (p.1, p.2))
+fn info(id: &str) -> (String, char) {
+    if let Some(name) = id.strip_prefix("script:") { return (name.into(), '\u{E756}') }
+    PLUGINS.iter().find(|p| p.0 == id).map_or(("Unknown".into(), '\u{E9CE}'), |p| (p.1.into(), p.2))
+}
+
+/// Every plugin id there is: the built-in ones, then one per script in settings.json.
+fn all_ids(s: &settings::Settings) -> Vec<String> {
+    PLUGINS.iter().map(|p| p.0.to_string()).chain(s.plugins.scripts.keys().map(|k| format!("script:{k}"))).collect()
 }
 
 fn mix(a: u32, b: u32, t: f32) -> u32 {
@@ -115,7 +123,7 @@ fn move_to(left: &mut Vec<String>, right: &mut Vec<String>, id: &str, zone: usiz
 
 /// The three chip lists: left island, right island, and known plugins on neither.
 fn zones(s: &settings::Settings) -> [Vec<String>; 3] {
-    let avail = PLUGINS.iter().map(|p| p.0.to_string()).filter(|id| !s.has(id)).collect();
+    let avail = all_ids(s).into_iter().filter(|id| !s.has(id)).collect();
     [s.left.clone(), s.right.clone(), avail]
 }
 
@@ -198,7 +206,7 @@ unsafe fn boxed(k: &mut Canvas, x0: i32, x1: i32, y0: i32, y1: i32, r: f32, edge
 
 unsafe fn chip_w(dc: HDC, id: &str) -> i32 {
     let (name, glyph) = info(id);
-    11 + measure(dc, F_ICON14, &glyph.to_string()) + 7 + measure(dc, F_TEXT, name) + 13
+    11 + measure(dc, F_ICON14, &glyph.to_string()) + 7 + measure(dc, F_TEXT, &name) + 13
 }
 
 /// One plugin chip at (x, y); `look`: 0 normal, 1 hovered, 2 selected, 3 off the bar.
@@ -214,7 +222,7 @@ unsafe fn chip(k: &mut Canvas, id: &str, x: i32, y: i32, w: i32, look: u8, accen
     let (ic, tc) = match look { 2 => (accent, FG), 3 => (MUTED, 0xa0a0a0), _ => (ICON, FG) };
     let g = glyph.to_string();
     label(dc, F_ICON14, x + 11, y + CHIP_H / 2, &g, ic, false);
-    label(dc, F_TEXT, x + 11 + measure(dc, F_ICON14, &g) + 7, y + CHIP_H / 2, name, tc, false);
+    label(dc, F_TEXT, x + 11 + measure(dc, F_ICON14, &g) + 7, y + CHIP_H / 2, &name, tc, false);
 }
 
 unsafe fn toggle(k: &mut Canvas, x: i32, cy: i32, on: bool) {
@@ -412,7 +420,7 @@ unsafe fn options_panel(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits:
     let (name, glyph) = info(id);
     k.pill(x0 + 16, x0 + 50, y0 + 16, y0 + 50, 9.0, mix(accent, CARD, 0.18));
     label(dc, F_ICON, x0 + 33, y0 + 33, &glyph.to_string(), accent, true);
-    label(dc, F_TEXT13, x0 + 60, y0 + 25, name, FG, false);
+    label(dc, F_TEXT13, x0 + 60, y0 + 25, &name, FG, false);
     let place = [&s.left, &s.right].iter().enumerate().find_map(|(z, l)| l.iter().position(|p| p == id).map(|i| (z, i, l.len())));
     let sub = match place {
         Some((z, i, n)) => format!("{} \u{B7} {} of {n}", ZONES[z], i + 1),
@@ -446,6 +454,21 @@ unsafe fn options_panel(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits:
         "quota" => {
             let rc = path_field(k, y, "Usage script", &s.plugins.quota.script, hov(Hit::Opt(Opt::Script)));
             hits.push((rc, Hit::Opt(Opt::Script)));
+        }
+        "lang" => {
+            label(dc, F_TEXT11, x0 + 16, y, "Shows UniKey's V / E mode while UniKey runs,", MUTED, false);
+            label(dc, F_TEXT11, x0 + 16, y + 18, "else the focused window's keyboard layout.", MUTED, false);
+            label(dc, F_TEXT11, x0 + 16, y + 36, "Click to switch.", MUTED, false);
+        }
+        _ if id.starts_with("script:") => {
+            let sc = s.plugins.scripts.get(&id[7..]).cloned().unwrap_or_default();
+            let click = if sc.click.is_empty() { "(runs it again)".to_string() } else { sc.click };
+            for (i, (title, value)) in [("Command", sc.cmd), (&*format!("Every {} s; click", sc.every), click)].into_iter().enumerate() {
+                let y = y + i as i32 * 50;
+                label(dc, F_TEXT11, x0 + 16, y, title, MUTED, false);
+                cc::label_fit(dc, F_TEXT, x0 + 16, x1 - 16, y + 20, &value, FG);
+            }
+            label(dc, F_TEXT11, x0 + 16, y + 104, "Edit scripts in settings.json (General tab).", MUTED, false);
         }
         _ => label(dc, F_TEXT, x0 + 16, y, "No options for this plugin.", MUTED, false),
     }
@@ -699,7 +722,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 pub(crate) unsafe fn refresh() {
     prefs(|p| {
         if !IsWindowVisible(p.win).as_bool() { return }
-        if p.sel.as_ref().is_some_and(|id| !PLUGINS.iter().any(|q| q.0 == id)) { p.sel = None }
+        if p.sel.as_ref().is_some_and(|id| !all_ids(&cfg()).contains(id)) { p.sel = None }
         paint(p);
     });
 }
@@ -775,6 +798,10 @@ mod tests {
     fn available_is_every_plugin_off_the_bar() {
         let s = settings::Settings::default();
         assert_eq!(zones(&s)[2], ["stats"]);
+        let mut s2 = s.clone();
+        s2.plugins.scripts.insert("weather".into(), Default::default());
+        assert_eq!(zones(&s2)[2], ["stats", "script:weather"]);
+        assert_eq!(info("script:weather").0, "weather");
         assert!(PLUGINS.iter().all(|p| s.has(p.0) || p.0 == "stats"));
     }
 
