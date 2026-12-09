@@ -9,13 +9,19 @@ use windows::Win32::{
         Ndis::IfOperStatusUp,
         WiFi::*,
     },
-    Networking::WinSock::{NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintLocalAccess, NL_NETWORK_CONNECTIVITY_HINT},
+    Networking::WinSock::{
+        NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintInternetAccess, NetworkConnectivityLevelHintLocalAccess,
+        NetworkConnectivityLevelHintNone, NL_NETWORK_CONNECTIVITY_HINT, NL_NETWORK_CONNECTIVITY_LEVEL_HINT,
+    },
 };
+use std::time::Instant;
 
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum Link {
     Offline,
     Wired,
+    /// Online through something that is neither wired nor Wi-Fi (cellular, a USB modem...).
+    Other,
     /// `name` empty when Windows won't say (no location access on 24H2+); `signal` 0-100, None when
     /// the connection query was refused outright.
     Wifi { name: String, signal: Option<u32> },
@@ -47,6 +53,7 @@ pub(crate) fn icon(n: &Net) -> (Option<char>, char, u32) {
         (Link::Offline, _) => (None, '\u{F384}', MUTED), // NetworkOffline: globe, crossed out
         (Link::Wired, true) => (None, '\u{E839}', ICON),
         (Link::Wired, false) => (None, '\u{EB56}', WARN),
+        (Link::Other, internet) => (None, '\u{E774}', if internet { ICON } else { WARN }), // Globe
         (Link::Wifi { signal, .. }, internet) => {
             let b = signal.map_or(4, bars); // unknown signal: plain Wi-Fi icon
             if internet {
@@ -64,6 +71,7 @@ pub(crate) fn label(n: &Net) -> String {
         Link::Wifi { name, .. } if !name.is_empty() => fit(name, 24),
         Link::Wifi { .. } => "Wi-Fi".into(),
         Link::Wired => "Ethernet".into(),
+        Link::Other => "Connected".into(),
         Link::Offline => "Offline".into(),
     }
 }
@@ -81,6 +89,22 @@ pub(crate) fn seg(n: &Net, named: bool) -> Seg {
 
 /// Our WLAN client handle, opened on first use and kept for the life of the process (0: not yet).
 static WLAN: AtomicIsize = AtomicIsize::new(0);
+
+/// Windows 11 24H2+ counts the connection query (name and signal) as reading your location: a
+/// one-time prompt, then an entry under "recent location activity" and the location icon while it
+/// keeps happening. So it isn't asked on every tick: again after REQUERY, at once when the
+/// connection changes, and only after RETRY once refused (location access may be turned on later).
+// ponytail: polls rather than subscribing to WlanRegisterNotification; the name and signal lag up
+// to REQUERY when roaming between networks without disconnecting.
+const REQUERY: Duration = Duration::from_secs(30);
+const RETRY: Duration = Duration::from_secs(600);
+struct Asked { iface: GUID, at: Instant, refused: bool, link: Link }
+thread_local!(static ASKED: RefCell<Option<Asked>> = const { RefCell::new(None) });
+
+/// The last answer for interface `iface` while it is still fresh enough to reuse.
+fn reuse(a: &Asked, iface: &GUID, now: Instant) -> bool {
+    a.iface == *iface && now.duration_since(a.at) < if a.refused { RETRY } else { REQUERY }
+}
 
 /// A physical wired adapter that is up.
 // ponytail: trusts the adapter's "hardware" flag; a virtual NIC that claims to be hardware and is
@@ -120,33 +144,49 @@ unsafe fn wifi() -> Option<Link> {
     let l = &*list;
     let ifs = std::slice::from_raw_parts(l.InterfaceInfo.as_ptr(), l.dwNumberOfItems as usize);
     let link = ifs.iter().find(|i| i.isState == wlan_interface_state_connected).map(|i| {
+        let now = Instant::now();
+        let kept = ASKED.with(|a| a.borrow().as_ref().filter(|a| reuse(a, &i.InterfaceGuid, now)).map(|a| a.link.clone()));
+        if let Some(link) = kept { return link }
         let (mut size, mut data) = (0u32, std::ptr::null_mut::<c_void>());
         let mut link = Link::Wifi { name: String::new(), signal: None };
-        if WlanQueryInterface(h, &i.InterfaceGuid, wlan_intf_opcode_current_connection, None, &mut size, &mut data, None) == 0 && !data.is_null() {
+        let err = WlanQueryInterface(h, &i.InterfaceGuid, wlan_intf_opcode_current_connection, None, &mut size, &mut data, None);
+        if err == 0 && !data.is_null() {
             if size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
                 let a = &(*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes;
                 link = Link::Wifi { name: ssid(a.dot11Ssid.uSSIDLength, &a.dot11Ssid.ucSSID), signal: Some(a.wlanSignalQuality.min(100)) };
             }
             WlanFreeMemory(data);
         }
+        let refused = err == ERROR_ACCESS_DENIED.0;
+        ASKED.with(|a| *a.borrow_mut() = Some(Asked { iface: i.InterfaceGuid, at: now, refused, link: link.clone() }));
         link
     });
+    if link.is_none() { ASKED.with(|a| *a.borrow_mut() = None) } // disconnected: ask afresh on the next connection
     WlanFreeMemory(list as *const c_void);
     link
 }
 
-/// False only when Windows' connectivity probe says local-only or captive portal; unknown counts as online.
-unsafe fn internet() -> bool {
+/// Windows' connectivity probe (the one behind its own network icon); None if it can't be asked.
+unsafe fn connectivity() -> Option<NL_NETWORK_CONNECTIVITY_LEVEL_HINT> {
     let mut hint = NL_NETWORK_CONNECTIVITY_HINT::default();
-    GetNetworkConnectivityHint(&mut hint).is_err()
-        || ![NetworkConnectivityLevelHintLocalAccess, NetworkConnectivityLevelHintConstrainedInternetAccess].contains(&hint.ConnectivityLevel)
+    GetNetworkConnectivityHint(&mut hint).is_ok().then_some(hint.ConnectivityLevel)
+}
+
+/// The state from what was found: a wired or Wi-Fi link, and the connectivity level. "None" (linked
+/// but no IP, e.g. DHCP failed), local-only and captive portal are "no internet"; unknown or
+/// unavailable counts as online. With neither link but internet all the same, it's some other link.
+fn decide(wired: bool, wifi: Option<Link>, level: Option<NL_NETWORK_CONNECTIVITY_LEVEL_HINT>) -> Net {
+    let limited = [NetworkConnectivityLevelHintNone, NetworkConnectivityLevelHintLocalAccess, NetworkConnectivityLevelHintConstrainedInternetAccess];
+    let online = level.is_none_or(|l| !limited.contains(&l));
+    let other = level.is_some_and(|l| l == NetworkConnectivityLevelHintInternetAccess || l == NetworkConnectivityLevelHintConstrainedInternetAccess);
+    let link = if wired { Link::Wired } else { wifi.unwrap_or(if other { Link::Other } else { Link::Offline }) };
+    Net { internet: link == Link::Offline || online, link }
 }
 
 /// The current state: one interface table read, plus a few calls to the WLAN service when not wired.
 pub(crate) unsafe fn read() -> Net {
-    let link = if wired() { Link::Wired } else { wifi().unwrap_or(Link::Offline) };
-    let internet = link == Link::Offline || internet();
-    Net { link, internet }
+    let wired = wired();
+    decide(wired, if wired { None } else { wifi() }, connectivity())
 }
 
 #[cfg(test)]
@@ -155,6 +195,33 @@ mod tests {
 
     fn wifi(name: &str, signal: Option<u32>, internet: bool) -> Net {
         Net { link: Link::Wifi { name: name.into(), signal }, internet }
+    }
+
+    #[test]
+    fn link_and_internet() {
+        use windows::Win32::Networking::WinSock::NetworkConnectivityLevelHintUnknown as Unknown;
+        let (net, local, none, portal) = (NetworkConnectivityLevelHintInternetAccess, NetworkConnectivityLevelHintLocalAccess, NetworkConnectivityLevelHintNone, NetworkConnectivityLevelHintConstrainedInternetAccess);
+        let w = || Some(Link::Wifi { name: "a".into(), signal: Some(80) });
+        assert_eq!(decide(true, None, Some(net)), Net { link: Link::Wired, internet: true });
+        assert!(!decide(false, w(), Some(local)).internet);
+        assert!(!decide(false, w(), Some(none)).internet); // Wi-Fi up, no IP
+        assert!(decide(false, w(), Some(Unknown)).internet); // not probed yet: don't warn
+        assert!(decide(false, w(), None).internet);
+        assert_eq!(decide(false, None, Some(net)), Net { link: Link::Other, internet: true }); // cellular
+        assert_eq!(decide(false, None, Some(portal)), Net { link: Link::Other, internet: false });
+        assert_eq!(decide(false, None, Some(none)), Net { link: Link::Offline, internet: true }); // offline: no warning on top
+        assert_eq!(decide(false, None, None).link, Link::Offline);
+    }
+
+    #[test]
+    fn wifi_query_is_not_repeated_every_tick() {
+        let (now, g) = (Instant::now(), GUID::from_u128(1));
+        let asked = |secs: u64, refused| Asked { iface: g, at: now - Duration::from_secs(secs), refused, link: Link::Offline };
+        assert!(reuse(&asked(5, false), &g, now));
+        assert!(!reuse(&asked(31, false), &g, now)); // signal refreshed every 30 s
+        assert!(!reuse(&asked(5, false), &GUID::from_u128(2), now)); // another adapter
+        assert!(reuse(&asked(300, true), &g, now)); // refused: not asked again for 10 minutes
+        assert!(!reuse(&asked(601, true), &g, now));
     }
 
     #[test]
@@ -184,6 +251,8 @@ mod tests {
         assert_eq!(icon(&Net { link: Link::Wired, internet: true }), (None, '\u{E839}', ICON));
         assert_eq!(icon(&Net { link: Link::Wired, internet: false }).1, '\u{EB56}');
         assert_eq!(icon(&Net { link: Link::Offline, internet: true }).1, '\u{F384}');
+        assert_eq!(icon(&Net { link: Link::Other, internet: true }), (None, '\u{E774}', ICON));
+        assert_eq!(icon(&Net { link: Link::Other, internet: false }).2, WARN);
     }
 
     #[test]

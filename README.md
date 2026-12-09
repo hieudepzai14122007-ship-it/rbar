@@ -105,10 +105,12 @@ with Windows, turn on *Start with Windows* in the General tab.
   <kbd>Ctrl</kbd>+<kbd>Win</kbd>+<kbd>←</kbd>/<kbd>→</kbd> for you.
 - On Windows 11 24H2 and later, Windows only tells apps the Wi-Fi name when they may use your
   location (Settings > Privacy & security > Location, *Let desktop apps access your location*).
-  Without it the Network plugin still shows Wi-Fi, and shows "Wi-Fi" for the name.
+  Without it the Network plugin still shows Wi-Fi, and shows "Wi-Fi" for the name. Windows counts
+  that query as a location read (rbar may appear under recent location activity), so rbar asks at
+  most every 30 seconds, and only every 10 minutes once Windows refuses.
 - rbar draws itself at the display scaling of the primary screen as it was when rbar started, so
-  it is sharp at 125%, 150% and so on. After changing the scaling, restart rbar; until then Windows
-  stretches it and it looks blurry. Popups opened on another screen with a different scaling are
+  it is sharp at 125%, 150% and so on. After changing the scaling, restart rbar (some Windows versions
+  need a sign-out first); until then Windows stretches it and it looks blurry. Popups opened on another screen with a different scaling are
   stretched by Windows too (the bar itself is always on the primary screen).
 - The folder and file pickers in settings run as a short-lived `rbar --pick` process, so the
   shell's dialog libraries never load into the bar itself.

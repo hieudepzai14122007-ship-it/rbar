@@ -145,9 +145,10 @@ pub(crate) fn reload_if_changed() -> bool {
         *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = now;
         return !BROKEN.swap(true, Relaxed);
     }
-    let before = cfg().clone();
+    let (before, was_broken) = (cfg().clone(), broken());
     load();
-    *cfg() != before
+    // fixed back to the same settings still counts: the settings window's warning has to go
+    *cfg() != before || was_broken
 }
 
 fn write(s: &Settings) {

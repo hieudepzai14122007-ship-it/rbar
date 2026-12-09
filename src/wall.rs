@@ -109,28 +109,38 @@ fn load_thumbs(files: Vec<PathBuf>, first: usize) -> mpsc::Receiver<(usize, Vec<
 
 // ---------------------------------------------------------------- strip geometry
 
+/// The band's geometry in physical pixels, worked out once per frame: card_at runs for every pixel,
+/// and px() there (an atomic load and a rounding each) tripled the cost of a frame.
+#[derive(Clone, Copy)]
+struct Strip { w: f32, mid: f32, pitch: f32 }
+
+impl Strip {
+    fn new(w: i32) -> Strip { Strip { w: w as f32, mid: px(HB) as f32 / 2.0, pitch: px(PITCH) as f32 } }
+}
+
 /// Which card (unwrapped index) covers band pixel (x, y), and the horizontal distance from that
 /// card's centre line. Cards lean right: the top of each card sits further right than its bottom.
-fn card_at(x: i32, y: i32, w: i32, offset: f32) -> (i64, f32) {
-    let xm = x as f32 + 0.5 + SLANT * (y as f32 + 0.5 - px(HB) as f32 / 2.0); // slide the pixel to mid-height
-    let k = ((xm - w as f32 / 2.0) / px(PITCH) as f32 + offset).round();
-    (k as i64, xm - centre(k as i64, w, offset))
+fn card_at(x: i32, y: i32, s: Strip, offset: f32) -> (i64, f32) {
+    let xm = x as f32 + 0.5 + SLANT * (y as f32 + 0.5 - s.mid); // slide the pixel to mid-height
+    let k = ((xm - s.w / 2.0) / s.pitch + offset).round();
+    (k as i64, xm - centre(k as i64, s, offset))
 }
 
 /// Mid-height centre x of card k.
-fn centre(k: i64, w: i32, offset: f32) -> f32 {
-    w as f32 / 2.0 + (k as f32 - offset) * px(PITCH) as f32
+fn centre(k: i64, s: Strip, offset: f32) -> f32 {
+    s.w / 2.0 + (k as f32 - offset) * s.pitch
 }
 
 unsafe fn render(g: &Gal) {
     let (hb, tw, e) = (px(HB), px(TW), px(2)); // band height, thumbnail width, the current card's frame
     let Some(c) = Canvas::new(g.w, hb) else { return };
     let n = g.files.len() as i64;
-    let half = px(PITCH) as f32 / 2.0 - GAP * scale() / 2.0;
+    let strip = Strip::new(g.w);
+    let half = strip.pitch / 2.0 - GAP * scale() / 2.0;
     if n > 0 {
         for y in 0..hb {
             for x in 0..g.w {
-                let (k, local) = card_at(x, y, g.w, g.offset);
+                let (k, local) = card_at(x, y, strip, g.offset);
                 let a = (half - local.abs() + 0.5).clamp(0.0, 1.0);
                 if a <= 0.0 { continue }
                 let i = k.rem_euclid(n) as usize;
@@ -138,7 +148,7 @@ unsafe fn render(g: &Gal) {
                 let p = if edge {
                     0xffff_ffff
                 } else if let Some(t) = &g.thumbs[i] {
-                    let tx = (x as f32 - centre(k, g.w, g.offset) + tw as f32 / 2.0) as i32;
+                    let tx = (x as f32 - centre(k, strip, g.offset) + tw as f32 / 2.0) as i32;
                     t[(y * tw + tx.clamp(0, tw - 1)) as usize]
                 } else {
                     0xff20_2020 // still loading
@@ -214,7 +224,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             gal(|g| {
                 let n = g.files.len() as i64;
                 if n == 0 { return }
-                let (k, _) = card_at(x, y, g.w, g.offset);
+                let (k, _) = card_at(x, y, Strip::new(g.w), g.offset);
                 if msg == WM_LBUTTONDBLCLK {
                     let p = g.files[k.rem_euclid(n) as usize].clone();
                     close(g, Some(p));
@@ -406,7 +416,7 @@ mod tests {
 
     #[test]
     fn strip_geometry() {
-        let w = 1920;
+        let w = Strip::new(1920);
         let mid = HB / 2;
         assert_eq!(card_at(960, mid, w, 0.0).0, 0); // centre card
         assert_eq!(card_at(960 + PITCH, mid, w, 0.0).0, 1);
