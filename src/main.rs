@@ -65,6 +65,7 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static KOMOREBI_UP: AtomicBool = AtomicBool::new(false);
 static KOMOREBI_MON: AtomicU32 = AtomicU32::new(0); // komorebi's index for the monitor whose workspaces the dots show
 
+mod apps;
 mod cc;
 mod media;
 mod prefs;
@@ -79,7 +80,7 @@ enum Kind { Launch, Ws(usize), Task(usize), Stats, Media, Lang, Tray, Wall, Quot
 #[derive(Clone, Copy)]
 enum Btn { Left, Middle, Right, WheelUp, WheelDown }
 
-struct Task { key: String, wins: Vec<HWND>, icon: HICON, icon_from: HWND } // icon_from: the window lending the icon, null for the exe's own
+struct Task { key: String, wins: Vec<HWND>, icon: HICON, icon_from: HWND } // icon_from: the window lending the icon, null for ours (the exe's, a Store app's cached one)
 struct Item { x0: i32, x1: i32, kind: Kind }
 struct Part { font: usize, text: String, color: u32, gap: i32 }
 struct Seg { kind: Kind, pad: i32, parts: Vec<Part> }
@@ -469,19 +470,39 @@ unsafe fn icon_of(h: HWND, exe: &str) -> (HICON, HWND) {
     (fi.hIcon, HWND::default())
 }
 
-/// One entry per running exe, in first-seen order; windows inside an entry are in z-order.
-// ponytail: groups by exe, so all Store apps share ApplicationFrameHost's icon.
-// Resolve the package (AppUserModelID) per window if those need telling apart.
+/// What groups a window on the taskbar: its exe, except for Store apps, whose windows all belong to
+/// ApplicationFrameHost.exe: those go by the hosted app's AppUserModelID ("app:<aumid>"), else by
+/// the exe of the app's CoreWindow inside the frame.
+unsafe fn task_key(h: HWND) -> String {
+    let exe = exe_of(h);
+    // only frame windows pay for the property store lookup; everything else stays one OpenProcess
+    if !exe.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case("ApplicationFrameHost.exe")) { return exe }
+    if let Some(id) = apps::aumid_of(h) { return format!("app:{id}") }
+    match FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) {
+        Ok(core) if !core.is_invalid() => exe_of(core),
+        _ => exe,
+    }
+}
+
+/// The icon for a task's window, as `icon_of`; Store apps get their cached icon, which is ours.
+unsafe fn task_icon(h: HWND, key: &str) -> (HICON, HWND) {
+    match key.strip_prefix("app:") {
+        Some(id) => apps::icon(id).map_or_else(|| icon_of(h, &exe_of(h)), |i| (i, HWND::default())),
+        None => icon_of(h, key),
+    }
+}
+
+/// One entry per running app, in first-seen order; windows inside an entry are in z-order.
 unsafe fn refresh_tasks(st: &mut St) {
     let mut wins: Vec<HWND> = Vec::new();
     let _ = EnumWindows(Some(enum_cb), LPARAM(&mut wins as *mut Vec<HWND> as isize));
     for t in &mut st.tasks { t.wins.clear() }
     for h in wins {
-        let key = exe_of(h);
+        let key = task_key(h);
         match st.tasks.iter_mut().find(|t| t.key == key) {
             Some(t) => t.wins.push(h),
             None => {
-                let (icon, icon_from) = icon_of(h, &key);
+                let (icon, icon_from) = task_icon(h, &key);
                 st.tasks.push(Task { key, wins: vec![h], icon, icon_from });
             }
         }
@@ -490,7 +511,7 @@ unsafe fn refresh_tasks(st: &mut St) {
     for t in &mut st.tasks {
         // the window that lent the icon has closed (the app's other windows remain): its icon may be gone too
         if !t.icon_from.is_invalid() && !t.wins.contains(&t.icon_from) {
-            (t.icon, t.icon_from) = icon_of(t.wins[0], &t.key);
+            (t.icon, t.icon_from) = task_icon(t.wins[0], &t.key);
         }
     }
     st.fg = GetForegroundWindow();
@@ -1426,6 +1447,18 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_OPEN_SETTINGS => prefs::open(),
         WM_SCRIPT_DONE => { with(|st| paint(st)); }
+        apps::WM_APPS => {
+            with(|st| {
+                // Store apps that started before the cache existed get their real icon now
+                for t in &mut st.tasks {
+                    if let Some(icon) = t.key.strip_prefix("app:").and_then(apps::icon).filter(|&i| i != t.icon) {
+                        (t.icon, t.icon_from) = (icon, HWND::default());
+                    }
+                }
+                paint(st);
+            });
+            search::apps_changed();
+        }
         media::WM_MEDIA => {
             with(|st| {
                 st.media = if cfg().has("media") { media::NOW.lock().ok().and_then(|n| n.clone()) } else { None };
@@ -1474,6 +1507,8 @@ fn main() {
         // `rbar --pick folder|file`: the settings window's path picker, in its own short-lived process
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).is_some_and(|a| a == "--pick") { return prefs::pick_main(args.get(2).map_or("file", |s| s.as_str())) }
+        // `rbar --apps`: refresh the Store apps cache (apps.rs), likewise out of the bar's process
+        if args.get(1).is_some_and(|a| a == "--apps") { return apps::main() }
         if let Ok(h) = FindWindowW(w!("rbar"), None).map_err(|_| ()).and_then(|h| if h.is_invalid() { Err(()) } else { Ok(h) }) {
             // already running: `rbar --settings` opens its settings window
             if args.get(1).is_some_and(|a| a == "--settings") {
@@ -1524,6 +1559,7 @@ fn main() {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
         start_tray(inst);
+        apps::start(hwnd);
         let raw = hwnd.0 as isize;
         std::thread::spawn(move || komorebi_thread(raw));
         std::thread::spawn(move || desktops_thread(raw));

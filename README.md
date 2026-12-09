@@ -104,3 +104,6 @@ with Windows, turn on *Start with Windows* in the General tab.
 - rbar is DPI-unaware and its sizes are fixed pixels, so it is sharpest at 100% display scaling.
 - The folder and file pickers in settings run as a short-lived `rbar --pick` process, so the
   shell's dialog libraries never load into the bar itself.
+- Store apps reach the launcher and the taskbar through a cache in `%LOCALAPPDATA%\rbar\apps\`
+  (names and icons), which a short-lived `rbar --apps` process rebuilds from `shell:AppsFolder`
+  at startup and when the search opens with a cache over 10 minutes old.
