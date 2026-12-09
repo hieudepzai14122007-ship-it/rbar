@@ -292,6 +292,7 @@ fn load_quota() -> Option<Quota> {
 // bar; move the request in-process (WinHTTP) if that shows up.
 fn fetch_quota() {
     let script = cfg().plugins.quota.script.clone();
+    if script.is_empty() { return }
     let _ = Command::new("powershell.exe").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script, "-Detached"]).creation_flags(NO_WINDOW).spawn();
 }
 
@@ -751,7 +752,10 @@ fn quota_parts(st: &St) -> Vec<Part> {
     match quota_view(st.quota.as_ref(), now()) {
         None => {
             let mut p = vec![part(F_NERD, '\u{F0766}', MUTED, 0), part(F_TEXT, format!("{nb}-"), MUTED, 0)];
-            if st.quota_alt { p.push(part(F_TEXT, format!("{nb}not connected - run claude in a terminal to log in"), FG, 0)) }
+            if st.quota_alt {
+                let hint = if cfg().plugins.quota.script.is_empty() { "no usage script - set one in Settings" } else { "not connected - run claude in a terminal to log in" };
+                p.push(part(F_TEXT, format!("{nb}{hint}"), FG, 0))
+            }
             p
         }
         Some((five, week, updated)) => {
@@ -1731,7 +1735,7 @@ mod tests {
             let mut c = Canvas::new(1920, H).unwrap();
             let (items, left_end, right_start) = islands(&idle_bar(), &mut c, &s.left, &s.right);
             use Kind::*;
-            assert_eq!(kinds(&items), [Launch, Ws(0), Ws(1), Ws(2), Lang, Tray, Wall, Quota, Network, Volume, Clock, Control]);
+            assert_eq!(kinds(&items), [Launch, Ws(0), Ws(1), Ws(2), Lang, Tray, Wall, Network, Volume, Clock, Control]);
             assert_eq!(items[0].x0, 0);
             assert_eq!(items.last().unwrap().x1, 1920); // right island ends at the screen edge
             assert!(left_end < right_start);
