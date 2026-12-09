@@ -1,0 +1,76 @@
+# Build rbar on Windows, run the tests and make the installer, on every push to main and every
+# pull request. Pushing a tag like v0.1.0 (matching `version` in Cargo.toml) also publishes a
+# GitHub Release with the installer, the bare exe and the Claude quota script.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # to publish the release
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Read the version
+        id: version
+        shell: bash
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)" >> "$GITHUB_OUTPUT"
+
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          choco upgrade innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.version.outputs.version }}" installer\rbar.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target\release\rbar.exe dist\rbar.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rbar-${{ steps.version.outputs.version }}
+          path: dist/*.exe
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "${{ github.ref_name }}" != "v$VERSION" ]; then
+            echo "Tag ${{ github.ref_name }} doesn't match version $VERSION in Cargo.toml." >&2
+            exit 1
+          fi
+          gh release create "v$VERSION" "dist/rbar-setup-$VERSION.exe" dist/rbar.exe extras/claude-quota.ps1 \
+            --title "rbar $VERSION" --notes "$(cat <<EOF
+          **Install:** download \`rbar-setup-$VERSION.exe\` below and run it. No admin rights needed.
+          To update, run a newer setup over it; to remove, use Settings → Apps → Installed apps.
+
+          Windows may say *Windows protected your PC*, because rbar isn't code-signed.
+          Click **More info**, then **Run anyway**.
+
+          \`rbar.exe\` is the bare program, if you'd rather not install anything.
+          \`claude-quota.ps1\` feeds the optional Claude quota plugin (see the README).
+          EOF
+          )"
