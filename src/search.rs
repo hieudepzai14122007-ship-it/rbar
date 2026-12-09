@@ -19,7 +19,7 @@ const RADIUS: f32 = 14.0;
 
 struct Search {
     win: HWND,
-    x: i32,
+    x: i32, // on screen, physical; everything else here is logical
     y: i32,
     apps: Vec<(String, Target)>,
     query: String,
@@ -179,10 +179,9 @@ fn row_at(s: &Search, y: i32) -> Option<usize> {
 
 unsafe fn paint(s: &mut Search) {
     let h = height(s.hits.len());
-    let Some(mut k) = Canvas::new(W, h) else { return };
+    let Some(mut k) = Canvas::new(px(W), px(h)) else { return };
     let dc = k.dc;
-    k.pill(0, W, 0, h, RADIUS, POPUP_EDGE);
-    k.pill(1, W - 1, 1, h - 1, RADIUS - 1.0, POPUP_BG);
+    k.boxed(0, W, 0, h, RADIUS, POPUP_EDGE, POPUP_BG);
 
     // search row: magnifier, query (its tail kept in view) or placeholder, caret
     let (cy, x0, right) = (TOP / 2, 52, W - 20);
@@ -200,12 +199,13 @@ unsafe fn paint(s: &mut Search) {
 
     // results: icon, name over folder; the selected row gets a pill
     if !s.hits.is_empty() {
-        k.pill(0, W, TOP, TOP + 1, 0.5, POPUP_EDGE);
+        k.line(0, W, TOP, POPUP_EDGE);
         for (r, i) in s.hits.clone().into_iter().enumerate() {
             let y = TOP + 1 + PAD + r as i32 * ROW;
             if r == s.sel { k.pill(PAD, W - PAD, y, y + ROW, 8.0, POPUP_HOVER) }
             let target = s.apps[i].1.clone();
-            if let Some(icon) = icon_for(s, &target) { let _ = DrawIconEx(dc, PAD + 10, y + 6, icon, 32, 32, 0, None, DI_NORMAL); }
+            // the shell's large icons and the Store apps cache both come at px(32): sharp at any scale
+            if let Some(icon) = icon_for(s, &target) { k.draw_icon(PAD + 10, y + 6, icon, 32) }
             cc::label_fit(dc, F_TEXT13, PAD + 54, W - PAD - 12, y + 15, &s.apps[i].0, FG);
             cc::label_fit(dc, F_TEXT11, PAD + 54, W - PAD - 12, y + 31, &folder(&target), MUTED);
         }
@@ -248,7 +248,7 @@ unsafe fn clipboard() -> Option<String> {
 
 // ponytail: plain WM_CHAR typing, no IME composition window (CJK input methods won't work).
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+    let (x, y) = lg_xy(lp); // the mouse in the window, logical
     let edit = |f: &dyn Fn(&mut String)| { search(|s| { f(&mut s.query); refilter(s); paint(s) }); };
     match msg {
         // control characters (Enter, Esc, Backspace, Ctrl+Backspace's 0x7f, Ctrl+V's 0x16) are keys below
@@ -317,8 +317,8 @@ pub(crate) unsafe fn toggle() {
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..zeroed() };
         let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY), &mut mi);
         let m = mi.rcMonitor;
-        (s.x, s.y) = ((m.left + m.right - W) / 2, m.top + (m.bottom - m.top) * 22 / 100);
-        s.mouse = (p.x - s.x, p.y - s.y);
+        (s.x, s.y) = ((m.left + m.right - px(W)) / 2, m.top + (m.bottom - m.top) * 22 / 100);
+        s.mouse = (lg(p.x - s.x), lg(p.y - s.y));
         s.apps = all_apps();
         apps::refresh(Duration::from_secs(600)); // a Store app installed since: back with WM_APPS
         s.query.clear();

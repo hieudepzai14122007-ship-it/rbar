@@ -9,7 +9,7 @@ use windows::{
     Win32::{Graphics::Imaging::*, System::WinRT::CreateStreamOverRandomAccessStream},
 };
 
-pub(crate) const THUMB: i32 = 36; // YASB thumbnail_size
+pub(crate) const THUMB: i32 = 36; // YASB thumbnail_size, logical
 pub(crate) const WM_MEDIA: u32 = WM_APP + 7; // posted to every window that asked, when NOW changes
 
 #[derive(Clone)]
@@ -18,7 +18,7 @@ pub(crate) struct Now {
     pub artist: String,
     pub playing: bool,
     pub can: [bool; 3], // previous, play/pause, next
-    pub thumb: Option<Vec<u32>>, // THUMB x THUMB, premultiplied BGRA
+    pub thumb: Option<Vec<u32>>, // px(THUMB) square (physical pixels), premultiplied BGRA
 }
 
 pub(crate) enum Cmd { Refresh, Switch(i32), Prev, Toggle, Next }
@@ -103,5 +103,5 @@ unsafe fn thumbnail(r: &IRandomAccessStreamReference) -> Option<Vec<u32>> {
     let istream: IStream = CreateStreamOverRandomAccessStream(&stream).ok()?;
     let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
     let dec = f.CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-    wall::cover(&f, &dec, THUMB, THUMB, 2)
+    wall::cover(&f, &dec, px(THUMB), px(THUMB), 2)
 }

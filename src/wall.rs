@@ -6,6 +6,7 @@ use super::*;
 use std::{path::PathBuf, sync::mpsc, time::Instant};
 use windows::Win32::Graphics::Imaging::*;
 
+// The strip is drawn pixel by pixel, so it works in physical pixels: these sizes go through px().
 const PITCH: i32 = 240; // card spacing (YASB image_width)
 const HB: i32 = 427; // band height: 240 wide at 16:9, portrait
 const SLANT: f32 = 0.21; // card edges lean ~12 degrees
@@ -99,7 +100,7 @@ fn load_thumbs(files: Vec<PathBuf>, first: usize) -> mpsc::Receiver<(usize, Vec<
         let n = files.len();
         let order = (0..n).map(|d| if d % 2 == 0 { (first + d / 2) % n } else { (first + n - d / 2 - 1) % n });
         for i in order {
-            let Some(px) = decode_cover(&f, &files[i], TW, HB, 2) else { continue };
+            let Some(px) = decode_cover(&f, &files[i], px(TW), px(HB), 2) else { continue };
             if tx.send((i, px)).is_err() { return } // gallery closed
         }
     });
@@ -111,33 +112,34 @@ fn load_thumbs(files: Vec<PathBuf>, first: usize) -> mpsc::Receiver<(usize, Vec<
 /// Which card (unwrapped index) covers band pixel (x, y), and the horizontal distance from that
 /// card's centre line. Cards lean right: the top of each card sits further right than its bottom.
 fn card_at(x: i32, y: i32, w: i32, offset: f32) -> (i64, f32) {
-    let xm = x as f32 + 0.5 + SLANT * (y as f32 + 0.5 - HB as f32 / 2.0); // slide the pixel to mid-height
-    let k = ((xm - w as f32 / 2.0) / PITCH as f32 + offset).round();
+    let xm = x as f32 + 0.5 + SLANT * (y as f32 + 0.5 - px(HB) as f32 / 2.0); // slide the pixel to mid-height
+    let k = ((xm - w as f32 / 2.0) / px(PITCH) as f32 + offset).round();
     (k as i64, xm - centre(k as i64, w, offset))
 }
 
 /// Mid-height centre x of card k.
 fn centre(k: i64, w: i32, offset: f32) -> f32 {
-    w as f32 / 2.0 + (k as f32 - offset) * PITCH as f32
+    w as f32 / 2.0 + (k as f32 - offset) * px(PITCH) as f32
 }
 
 unsafe fn render(g: &Gal) {
-    let Some(c) = Canvas::new(g.w, HB) else { return };
+    let (hb, tw, e) = (px(HB), px(TW), px(2)); // band height, thumbnail width, the current card's frame
+    let Some(c) = Canvas::new(g.w, hb) else { return };
     let n = g.files.len() as i64;
-    let half = PITCH as f32 / 2.0 - GAP / 2.0;
+    let half = px(PITCH) as f32 / 2.0 - GAP * scale() / 2.0;
     if n > 0 {
-        for y in 0..HB {
+        for y in 0..hb {
             for x in 0..g.w {
                 let (k, local) = card_at(x, y, g.w, g.offset);
                 let a = (half - local.abs() + 0.5).clamp(0.0, 1.0);
                 if a <= 0.0 { continue }
                 let i = k.rem_euclid(n) as usize;
-                let edge = g.current == Some(i) && (y < 2 || y >= HB - 2 || local.abs() > half - 2.0);
+                let edge = g.current == Some(i) && (y < e || y >= hb - e || local.abs() > half - e as f32);
                 let p = if edge {
                     0xffff_ffff
                 } else if let Some(t) = &g.thumbs[i] {
-                    let tx = (x as f32 - centre(k, g.w, g.offset) + TW as f32 / 2.0) as i32;
-                    t[(y * TW + tx.clamp(0, TW - 1)) as usize]
+                    let tx = (x as f32 - centre(k, g.w, g.offset) + tw as f32 / 2.0) as i32;
+                    t[(y * tw + tx.clamp(0, tw - 1)) as usize]
                 } else {
                     0xff20_2020 // still loading
                 };
@@ -181,7 +183,7 @@ unsafe fn tick(g: &mut Gal) -> Option<PathBuf> {
         let _ = KillTimer(Some(g.win), TIMER);
         let _ = ShowWindow(g.win, SW_HIDE);
         g.rx = None; // stops the loader
-        g.thumbs = Vec::new(); // ~7 MB, only needed while open
+        g.thumbs = Vec::new(); // ~7 MB at 100%, only needed while open
         return g.apply.take();
     }
     if dirty { render(g) } else if faded { set_alpha(g) }
@@ -189,7 +191,7 @@ unsafe fn tick(g: &mut Gal) -> Option<PathBuf> {
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32); // physical, like the strip
     let scroll = |d: f32| { gal(|g| g.target = (g.target + d).round()); };
     match msg {
         WM_TIMER => {
@@ -250,7 +252,7 @@ pub(crate) unsafe fn toggle() {
         let cur = current_wallpaper().map(|c| c.to_string_lossy().to_lowercase());
         g.current = g.files.iter().position(|f| Some(f.to_string_lossy().to_lowercase()) == cur);
         let start = g.current.unwrap_or(0);
-        (g.x, g.y, g.w) = (m.left, m.top + (m.bottom - m.top - HB) / 2, m.right - m.left);
+        (g.x, g.y, g.w) = (m.left, m.top + (m.bottom - m.top - px(HB)) / 2, m.right - m.left);
         (g.offset, g.target, g.alpha, g.closing, g.apply) = (start as f32, start as f32, 0.0, false, None);
         g.thumbs = vec![None; g.files.len()];
         g.rx = (!g.files.is_empty()).then(|| load_thumbs(g.files.clone(), start));

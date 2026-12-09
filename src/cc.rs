@@ -50,7 +50,7 @@ enum Hit { Profile, Settings, Power, Quick(usize), Slider(usize), Source(usize),
 
 struct Cc {
     win: HWND,
-    x: i32,
+    x: i32, // on screen, physical; everything else here is logical
     y: i32,
     hover: Option<Hit>,
     drag: Option<usize>,
@@ -217,14 +217,13 @@ fn slider_value(x: i32) -> f32 {
 
 unsafe fn paint(c: &mut Cc) {
     let ht = HT + if c.media.is_some() { MEDIA_H } else { 0 };
-    let Some(mut k) = Canvas::new(W, ht) else { return };
+    let Some(mut k) = Canvas::new(px(W), px(ht)) else { return };
     let dc = k.dc;
     c.hits.clear();
     let hov = |h: Hit| c.hover == Some(h);
     let mut hits = Vec::new();
     let mut hit = |x0: i32, y0: i32, x1: i32, y1: i32, h: Hit| hits.push((RECT { left: x0, top: y0, right: x1, bottom: y1 }, h));
-    k.pill(0, W, 0, ht, 8.0, EDGE);
-    k.pill(1, W - 1, 1, ht - 1, 7.0, BG);
+    k.boxed(0, W, 0, ht, 8.0, EDGE, BG);
 
     // system controls: profile, settings, power
     k.pill(16, 44, 13, 41, 14.0, 0xfafafa);
@@ -241,13 +240,12 @@ unsafe fn paint(c: &mut Cc) {
         let (x, y) = (16 + (i % 3) as i32 * 112, 60 + (i / 3) as i32 * 78);
         let (on, h) = (c.on[i], Hit::Quick(i));
         let fill = match (on, hov(h)) { (true, true) => ON_HOVER, (true, false) => ON, (false, true) => BOX_HOVER, _ => BOX };
-        k.pill(x, x + 104, y, y + 48, 6.0, if on { fill } else if hov(h) { 0x282828 } else { BOX_EDGE });
-        k.pill(x + 1, x + 103, y + 1, y + 47, 5.0, fill);
+        k.boxed(x, x + 104, y, y + 48, 6.0, if on { fill } else if hov(h) { 0x282828 } else { BOX_EDGE }, fill);
         label(dc, F_ICON, x + 52, y + 24, &glyph.to_string(), if on { 0 } else { FG }, true);
         label(dc, F_TEXT, x + 52, y + 63, name, FG, true);
         hit(x, y, x + 104, y + 48, h);
     }
-    k.pill(0, W, 310, 311, 0.5, LINE);
+    k.line(0, W, 310, LINE);
 
     // sliders
     for (i, glyph) in SLIDERS.iter().enumerate() {
@@ -268,14 +266,13 @@ unsafe fn paint(c: &mut Cc) {
         hit(TRACK_X.0 - 10, y0, TRACK_X.1 + 10, y0 + 34, Hit::Slider(i));
         hit(316, cy - 12, 340, cy + 12, Hit::Source(i));
     }
-    k.pill(0, W, 444, 445, 0.5, LINE);
+    k.line(0, W, 444, LINE);
 
     // power plan and power mode
     let mode = c.mode.map_or("Unavailable", |g| mode_name(&g));
     for (x0, title, value, h) in [(16, "Power Plan", c.plan.as_str(), Hit::Plan), (184, "Power Mode", mode, Hit::Mode)] {
         let (y0, enabled) = (461, h == Hit::Plan || c.mode.is_some());
-        k.pill(x0, x0 + 160, y0, y0 + 54, 6.0, BOX_EDGE);
-        k.pill(x0 + 1, x0 + 159, y0 + 1, y0 + 53, 5.0, if hov(h) && enabled { BOX_HOVER } else { BOX });
+        k.boxed(x0, x0 + 160, y0, y0 + 54, 6.0, BOX_EDGE, if hov(h) && enabled { BOX_HOVER } else { BOX });
         label(dc, F_TEXT11, x0 + 11, y0 + 17, title, DIM, false);
         label_fit(dc, F_TEXT13, x0 + 11, x0 + 130, y0 + 35, value, if enabled { FG } else { DIM }); // "..." before the arrow
         label(dc, F_ICON14, x0 + 142, y0 + 27, "\u{E76C}", DIM, true);
@@ -284,22 +281,24 @@ unsafe fn paint(c: &mut Cc) {
 
     // media: thumbnail, title over artist, previous / play-pause / next (YASB's media section)
     if let Some(m) = &c.media {
-        k.pill(0, W, HT, HT + 1, 0.5, LINE);
+        k.line(0, W, HT, LINE);
         k.pill(1, W - 1, HT + 1, ht - 1, 7.0, MEDIA_BG);
         let (tx, ty, th) = (12, HT + 13, media::THUMB);
         match &m.thumb {
-            Some(t) => {
+            // decoded at px(THUMB) square (media.rs); blended in physical pixels
+            Some(t) if t.len() == (px(th) * px(th)) as usize => {
+                let (tx, ty, th) = (px(tx), px(ty), px(th));
                 let _ = GdiFlush();
                 for y in 0..th {
                     for x in 0..th {
-                        let a = rounded(x, y, 0, th, 0, th, 4.0);
-                        let (s, p) = (t[(y * th + x) as usize], &mut k.px[((ty + y) * W + tx + x) as usize]);
+                        let a = rounded(x, y, 0, th, 0, th, 4.0 * scale());
+                        let (s, p) = (t[(y * th + x) as usize], &mut k.px[((ty + y) * k.w + tx + x) as usize]);
                         let ch = |sh: u32| (((*p >> sh & 0xff) as f32 * (1.0 - a) + (s >> sh & 0xff) as f32 * a) as u32) << sh;
                         *p = ch(16) | ch(8) | ch(0);
                     }
                 }
             }
-            None => {
+            _ => {
                 k.pill(tx, tx + th, ty, ty + th, 4.0, 0x1c1c1c);
                 label(dc, F_ICON, tx + th / 2, ty + th / 2, "\u{E8D6}", DIM, true);
             }
@@ -322,12 +321,12 @@ unsafe fn paint(c: &mut Cc) {
 
 // ---------------------------------------------------------------- input
 
-/// Text from `x`, cut with "..." where it would pass `right`.
+/// Text from `x`, cut with "..." where it would pass `right` (logical pixels).
 pub(crate) unsafe fn label_fit(dc: HDC, f: usize, x: i32, right: i32, cy: i32, s: &str, color: u32) {
     SelectObject(dc, font(f).into());
     SetTextColor(dc, cref(color));
     let mut w: Vec<u16> = s.encode_utf16().collect();
-    let mut rc = RECT { left: x, top: cy - 20, right, bottom: cy + 20 };
+    let mut rc = RECT { left: px(x), top: px(cy - 20), right: px(right), bottom: px(cy + 20) };
     DrawTextW(dc, &mut w, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT | DT_END_ELLIPSIS);
 }
 
@@ -398,7 +397,8 @@ unsafe fn click(c: &mut Cc, h: Hit) {
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+    let (sx, sy) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32); // physical
+    let (x, y) = (lg(sx), lg(sy)); // the mouse in the panel, logical
     let at = |c: &Cc| c.hits.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, h)| *h);
     match msg {
         WM_MOUSEMOVE => {
@@ -460,7 +460,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         // wheel over the media row switches between apps that are playing, like YASB
         WM_MOUSEWHEEL => {
             cc(|c| {
-                if c.media.is_some() && y - c.y >= HT {
+                if c.media.is_some() && lg(sy - c.y) >= HT { // screen coords
                     media::send(media::Cmd::Switch(if (wp.0 >> 16) as i16 > 0 { -1 } else { 1 }), c.win);
                 }
             });
@@ -478,7 +478,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     LRESULT(0)
 }
 
-/// Open the panel with its top-right corner at (right, top), or close it if it is open.
+/// Open the panel with its top-right corner at screen (right, top), physical, or close it if it is open.
 pub(crate) unsafe fn toggle(right: i32, top: i32) {
     if LENT.get() { return } // open, with a menu up
     if CC.with(|s| s.borrow().is_none()) {
@@ -493,7 +493,7 @@ pub(crate) unsafe fn toggle(right: i32, top: i32) {
     }
     cc(|c| {
         if IsWindowVisible(c.win).as_bool() { return hide(c) }
-        (c.x, c.y, c.hover, c.drag) = (right - W, top, None, None); // a drag cut short last time must not carry on
+        (c.x, c.y, c.hover, c.drag) = (right - px(W), top, None, None); // a drag cut short last time must not carry on
         refresh(c);
         paint(c);
         read_brightness(c.win);

@@ -39,8 +39,38 @@ const ICON: u32 = 0xe6e6e6;
 const MUTED: u32 = 0x868686;
 const PILL: u32 = 0x262626; // white at 15% over black
 const WS_IDLE: u32 = 0x3d3d3d;
-// ponytail: fixed pixel sizes, process is DPI-unaware so Windows scales it (blurry above 100%).
-// Go per-monitor DPI aware and scale these if the display scaling ever changes.
+
+// ---- display scaling
+// rbar is system-DPI aware (rbar.manifest): Windows stops stretching it and hands it physical
+// pixels everywhere (screen and monitor sizes, cursor, mouse messages, appbar rects). Every size in
+// the code stays a logical number measured at 100%; the drawing primitives (Canvas::pill / boxed /
+// line / draw_icon, text, label, cc::label_fit) scale them on the way out, and window procs turn
+// mouse positions back into logical ones with `lg`. Code that works on Canvas::px directly, and
+// window positions on screen, are physical.
+// ponytail: one scale for the whole process, read once at startup. Changing the display scaling
+// needs an rbar restart (Windows stretches it until then), and popups opened on a monitor with
+// another scaling are stretched by Windows. The bar is on the primary monitor, so it's always sharp.
+static SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32: tests never run startup, so they see 100%
+fn scale() -> f32 { f32::from_bits(SCALE.load(Relaxed)) }
+fn init_scale() {
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+    SCALE.store((dpi.max(96) as f32 / 96.0).to_bits(), Relaxed);
+}
+/// Logical pixels to physical at scale `s`, rounding halves up. Every edge goes through here, so two
+/// things that touch at 100% still touch at any scale (no seams at 125% / 175%).
+fn px_at(v: i32, s: f32) -> i32 { (v as f32 * s + 0.5).floor() as i32 }
+/// The logical pixel whose physical cell holds physical pixel `p`: px(lg(p)) <= p < px(lg(p) + 1),
+/// so hit tests in logical units agree with what was drawn.
+fn lg_at(p: i32, s: f32) -> i32 {
+    let mut v = ((p as f32 + 0.5) / s).floor() as i32; // right, or off by one at a float tie
+    while px_at(v, s) > p { v -= 1 }
+    while px_at(v + 1, s) <= p { v += 1 }
+    v
+}
+fn px(v: i32) -> i32 { px_at(v, scale()) }
+fn lg(p: i32) -> i32 { lg_at(p, scale()) }
+/// A lparam's client (x, y), physical, as logical pixels.
+fn lg_xy(lp: LPARAM) -> (i32, i32) { (lg((lp.0 & 0xffff) as i16 as i32), lg((lp.0 >> 16 & 0xffff) as i16 as i32)) }
 
 // font slots
 const F_TEXT: usize = 0;
@@ -458,17 +488,42 @@ unsafe fn exe_of(h: HWND) -> String {
     format!("pid:{pid}")
 }
 
+/// An icon's width in pixels (0 if it can't be read).
+unsafe fn icon_width(i: HICON) -> i32 {
+    let mut ii = ICONINFO::default();
+    if GetIconInfo(i, &mut ii).is_err() { return 0 }
+    let mut bm = BITMAP::default();
+    GetObjectW(ii.hbmMask.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut BITMAP as *mut c_void));
+    if !ii.hbmColor.is_invalid() { let _ = DeleteObject(ii.hbmColor.into()); }
+    let _ = DeleteObject(ii.hbmMask.into());
+    bm.bmWidth
+}
+
 /// The icon for window `h` and the window it belongs to (null when it is our own copy of the exe's).
 unsafe fn icon_of(h: HWND, exe: &str) -> (HICON, HWND) {
+    // At 100% the first icon there is, small ones first. Above, the smallest the window has that is
+    // at least the size drawn: an app's own 24 px icon at 150%, else a 32 px one shrunk beats a 16 px one blown up.
+    let want = px(16);
+    let take = |best: &mut Option<(i32, HICON)>, i: HICON| -> bool { // true: look no further
+        if want == 16 { *best = Some((16, i)); return true }
+        let w = icon_width(i);
+        if best.is_none_or(|(b, _)| if b < want { w > b } else { w >= want && w < b }) { *best = Some((w, i)) }
+        w == want
+    };
+    let mut best = None;
     for kind in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
         let mut r = 0usize;
         SendMessageTimeoutW(h, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut r));
-        if r != 0 { return (HICON(r as *mut c_void), h) }
+        if r != 0 && take(&mut best, HICON(r as *mut c_void)) { break }
     }
-    for idx in [GCLP_HICONSM, GCLP_HICON] {
-        let r = GetClassLongPtrW(h, idx);
-        if r != 0 { return (HICON(r as *mut c_void), h) }
+    if best.is_none() {
+        for idx in [GCLP_HICONSM, GCLP_HICON] {
+            let r = GetClassLongPtrW(h, idx);
+            if r != 0 && take(&mut best, HICON(r as *mut c_void)) { break }
+        }
     }
+    if let Some((_, i)) = best { return (i, h) }
+    // the shell's small icon comes at the scaled size (its image lists follow our DPI)
     // ponytail: exe icons are never freed (one small icon per distinct app ever opened).
     let mut fi = SHFILEINFOW::default();
     SHGetFileInfoW(PCWSTR(wide(exe).as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut fi), size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
@@ -771,7 +826,8 @@ unsafe fn signature(st: &St) -> String {
     s
 }
 
-/// Draw (or just measure) one run of text, vertically centred; returns its width.
+/// Draw (or just measure) one run of text, vertically centred on the bar; returns its width.
+/// Logical pixels in and out: GDI measures physical ones, rounded up here so the text fits the room laid out for it.
 unsafe fn text(dc: HDC, font: HFONT, x: i32, s: &str, color: u32, draw: bool) -> i32 {
     SelectObject(dc, font.into());
     let mut w: Vec<u16> = s.encode_utf16().collect();
@@ -779,21 +835,22 @@ unsafe fn text(dc: HDC, font: HFONT, x: i32, s: &str, color: u32, draw: bool) ->
     let _ = GetTextExtentPoint32W(dc, &w, &mut size);
     if draw {
         SetTextColor(dc, cref(color));
-        let mut rc = RECT { left: x, top: 0, right: x + size.cx, bottom: H - 1 };
+        let mut rc = RECT { left: px(x), top: 0, right: px(x) + size.cx, bottom: px(H - 1) };
         DrawTextW(dc, &mut w, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_NOCLIP);
     }
-    size.cx
+    (size.cx as f32 / scale()).ceil() as i32
 }
 
-/// Draw text vertically centred on `cy`, either starting at `x` or centred on it.
+/// Draw text vertically centred on `cy`, either starting at `x` or centred on it (logical pixels).
 unsafe fn label(dc: HDC, f: usize, x: i32, cy: i32, s: &str, color: u32, centered: bool) {
     SelectObject(dc, font(f).into());
     SetTextColor(dc, cref(color));
     let mut w: Vec<u16> = s.encode_utf16().collect();
+    let (top, bottom) = (px(cy - 20), px(cy + 20));
     let (mut rc, align) = if centered {
-        (RECT { left: x - 200, top: cy - 20, right: x + 200, bottom: cy + 20 }, DT_CENTER)
+        (RECT { left: px(x - 200), top, right: px(x + 200), bottom }, DT_CENTER)
     } else {
-        (RECT { left: x, top: cy - 20, right: x + 400, bottom: cy + 20 }, DT_LEFT)
+        (RECT { left: px(x), top, right: px(x + 400), bottom }, DT_LEFT)
     };
     DrawTextW(dc, &mut w, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | align);
 }
@@ -806,11 +863,13 @@ fn rounded(x: i32, y: i32, x0: i32, x1: i32, y0: i32, y1: i32, r: f32) -> f32 {
 }
 
 /// A 32-bit bitmap we draw into with GDI and by hand, then hand to a layered window.
+/// Its size (`w`, `h`, `px`) is physical pixels; the drawing methods take logical ones.
 // ponytail: a fresh bitmap per repaint (270 KB for the bar; repaints are rare).
 // Keep one around if repaints ever become frequent.
 struct Canvas { dc: HDC, bmp: HBITMAP, old: HGDIOBJ, px: &'static mut [u32], w: i32, h: i32 }
 
 impl Canvas {
+    /// A canvas of `w` x `h` physical pixels (popups pass `px(W)`, `px(HT)`).
     unsafe fn new(w: i32, h: i32) -> Option<Canvas> {
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..zeroed() },
@@ -828,8 +887,34 @@ impl Canvas {
         Some(Canvas { dc, bmp, old, px, w, h })
     }
 
-    /// Anti-aliased rounded rectangle, blended over what is already there.
+    /// Anti-aliased rounded rectangle, blended over what is already there (logical pixels).
     unsafe fn pill(&mut self, x0: i32, x1: i32, y0: i32, y1: i32, r: f32, rgb: u32) {
+        self.fill(px(x0), px(x1), px(y0), px(y1), r * scale(), rgb)
+    }
+
+    /// Rounded box with a 1 px edge (logical); the edge is as thick on every side at any scale.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn boxed(&mut self, x0: i32, x1: i32, y0: i32, y1: i32, r: f32, edge: u32, fill: u32) {
+        let (x0, x1, y0, y1, r, t) = (px(x0), px(x1), px(y0), px(y1), r * scale(), px(1));
+        self.fill(x0, x1, y0, y1, r, edge);
+        self.fill(x0 + t, x1 - t, y0 + t, y1 - t, r - t as f32, fill);
+    }
+
+    /// A 1 px divider from x0 to x1 with its top at y (logical), equally thick wherever it is.
+    unsafe fn line(&mut self, x0: i32, x1: i32, y: i32, rgb: u32) {
+        self.fill(px(x0), px(x1), px(y), px(y) + px(1), 0.5, rgb)
+    }
+
+    /// Draw `icon` `size` logical pixels square at (x, y).
+    // ponytail: DrawIconEx stretches the icon's one image to fit. Above 100% the callers fetch icons
+    // at the scaled size where that's cheap (icon_of, apps.rs, the shell's image lists); an app that
+    // only has a 16 px icon (tray icons of DPI-unaware apps) looks soft.
+    unsafe fn draw_icon(&self, x: i32, y: i32, icon: HICON, size: i32) {
+        let _ = DrawIconEx(self.dc, px(x), px(y), icon, px(size), px(size), 0, None, DI_NORMAL);
+    }
+
+    /// `pill` in physical pixels.
+    unsafe fn fill(&mut self, x0: i32, x1: i32, y0: i32, y1: i32, r: f32, rgb: u32) {
         let _ = GdiFlush(); // GDI batches; keep its drawing ordered with ours
         for y in y0.max(0)..y1.min(self.h) {
             for x in x0.max(0)..x1.min(self.w) {
@@ -844,9 +929,10 @@ impl Canvas {
         }
     }
 
-    /// Set alpha to a rounded rectangle filling the canvas. Edge pixels were painted over black,
-    /// so their colour is already scaled by the same coverage (premultiplied).
+    /// Set alpha to a rounded rectangle (radius `r` logical) filling the canvas. Edge pixels were
+    /// painted over black, so their colour is already scaled by the same coverage (premultiplied).
     unsafe fn clip_round(&mut self, r: f32) {
+        let r = r * scale();
         let _ = GdiFlush();
         for y in 0..self.h {
             for x in 0..self.w {
@@ -879,17 +965,18 @@ impl Drop for Canvas {
 }
 
 /// Opacity (0..=255) of the bar shape at a pixel: top rail plus the two islands, each with an
-/// S-curve on its inner side; square where it meets the screen edge.
+/// S-curve on its inner side; square where it meets the screen edge. Physical pixels throughout.
 fn cover(x: i32, y: i32, left_end: i32, right_start: i32, w: i32) -> u32 {
-    if y < RAIL { return 255 }
+    let (rail, r) = (px(RAIL), R * scale());
+    if y < rail { return 255 }
     let (mut px, py) = (x as f32 + 0.5, y as f32 + 0.5);
     let mut end = left_end as f32;
     if x >= w / 2 { (px, end) = (w as f32 - px, (w - right_start) as f32) } // mirror the right island
-    let mid = RAIL as f32 + R;
+    let mid = rail as f32 + r;
     let dist = |cx: f32, cy: f32| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-    let a = if px >= end + R { 0.0 }
-        else if px > end { if py < mid { dist(end + R, mid) - R + 0.5 } else { 0.0 } } // concave, under the rail
-        else if px > end - R && py > mid { R - dist(end - R, mid) + 0.5 } // convex bottom corner
+    let a = if px >= end + r { 0.0 }
+        else if px > end { if py < mid { dist(end + r, mid) - r + 0.5 } else { 0.0 } } // concave, under the rail
+        else if px > end - r && py > mid { r - dist(end - r, mid) + 0.5 } // convex bottom corner
         else { 1.0 };
     (a.clamp(0.0, 1.0) * 255.0) as u32
 }
@@ -920,7 +1007,7 @@ unsafe fn place(st: &St, c: &mut Canvas, id: &str, x: i32, items: &mut Vec<Item>
                 x += 2;
                 if draw {
                     if active || st.hover == Some(Kind::Task(i)) { c.pill(x, x + width, 5, 31, 12.0, PILL) }
-                    let _ = DrawIconEx(dc, x + (width - 16) / 2, 10, t.icon, 16, 16, 0, None, DI_NORMAL);
+                    c.draw_icon(x + (width - 16) / 2, 10, t.icon, 16);
                     items.push(Item { x0: x, x1: x + width, kind: Kind::Task(i) });
                 }
                 x += width + 2;
@@ -944,15 +1031,17 @@ unsafe fn place(st: &St, c: &mut Canvas, id: &str, x: i32, items: &mut Vec<Item>
 }
 
 /// Draw both islands' plugins: the left one from the screen edge rightwards, the right one from
-/// the other edge inwards. Returns the clickable items and where each island's flat part ends.
+/// the other edge inwards. Returns the clickable items and where each island's flat part ends (logical).
 unsafe fn islands(st: &St, c: &mut Canvas, left: &[String], right: &[String]) -> (Vec<Item>, i32, i32) {
     let mut items = Vec::new();
     let mut x = 0;
     for id in left { x = place(st, c, id, x, &mut items, true) }
     let left_end = if left.is_empty() { 0 } else { x + 6 + 12 };
     let total: i32 = right.iter().map(|id| place(st, c, id, 0, &mut Vec::new(), false)).sum();
-    let mut x = c.w - total;
-    let right_start = if right.is_empty() { c.w } else { x - 12 };
+    // the bar's width in logical pixels, rounded up: the screen's last pixel column still hits the last plugin
+    let w = lg(c.w - 1) + 1;
+    let mut x = w - total;
+    let right_start = if right.is_empty() { w } else { x - 12 };
     for id in right { x = place(st, c, id, x, &mut items, true) }
     (items, left_end, right_start)
 }
@@ -960,14 +1049,15 @@ unsafe fn islands(st: &St, c: &mut Canvas, left: &[String], right: &[String]) ->
 unsafe fn paint(st: &mut St) {
     let w = st.w;
     if w <= 0 { return }
-    let Some(mut c) = Canvas::new(w, H) else { return };
+    let Some(mut c) = Canvas::new(w, px(H)) else { return };
     let (left, right) = layout();
     let (items, left_end, right_start) = islands(st, &mut c, &left, &right);
     st.items = items;
 
     // GDI leaves alpha at 0: stamp the bar shape into the alpha channel
     let _ = GdiFlush();
-    for y in 0..H {
+    let (left_end, right_start) = (px(left_end), px(right_start).min(w));
+    for y in 0..c.h {
         for x in 0..w {
             let p = &mut c.px[(y * w + x) as usize];
             *p = match cover(x, y, left_end, right_start, w) {
@@ -999,6 +1089,7 @@ impl Tray {
     fn shown(&self) -> impl Iterator<Item = &TrayIcon> {
         self.icons.iter().filter(|i| !i.hidden && !i.icon.is_invalid() && !system_icon(&i.guid))
     }
+    /// The popup's size, logical.
     fn size(&self) -> (i32, i32) {
         let n = self.shown().count().max(1);
         let (cols, rows) = (n.min(TRAY_COLS) as i32, n.div_ceil(TRAY_COLS) as i32);
@@ -1099,7 +1190,7 @@ unsafe extern "system" fn spy_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 // "where is my icon?" (apps place their flyouts with this): say it is under the cursor
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
-                let corner = if std::ptr::read_unaligned((cd.lpData as *const i32).add(1)) == 1 { 0 } else { 16 };
+                let corner = if std::ptr::read_unaligned((cd.lpData as *const i32).add(1)) == 1 { 0 } else { px(16) };
                 return LRESULT(((p.x + corner) as u16 as isize) | ((p.y + corner) as u16 as isize) << 16);
             }
         }
@@ -1118,19 +1209,18 @@ unsafe extern "system" fn spy_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 
 unsafe fn paint_tray(t: &Tray) {
     let (w, h) = t.size();
-    let Some(mut c) = Canvas::new(w, h) else { return };
-    c.pill(0, w, 0, h, 8.0, POPUP_EDGE);
-    c.pill(1, w - 1, 1, h - 1, 7.0, POPUP_BG);
+    let Some(mut c) = Canvas::new(px(w), px(h)) else { return };
+    c.boxed(0, w, 0, h, 8.0, POPUP_EDGE, POPUP_BG);
     for (i, icon) in t.shown().enumerate() {
         let (x, y) = (TRAY_PAD + (i % TRAY_COLS) as i32 * TRAY_CELL, TRAY_PAD + (i / TRAY_COLS) as i32 * TRAY_CELL);
         if t.hover == Some(i) { c.pill(x, x + TRAY_CELL, y, y + TRAY_CELL, 6.0, POPUP_HOVER) }
-        let _ = DrawIconEx(c.dc, x + 10, y + 10, icon.icon, 16, 16, 0, None, DI_NORMAL);
+        c.draw_icon(x + 10, y + 10, icon.icon, 16); // whatever size the app gave the tray: a DPI-unaware app's is soft above 100%
     }
     c.clip_round(8.0);
     c.present(t.popup, t.x, t.y);
 }
 
-/// Open the popup centred under screen x `cx` with its top at `top`, or close it if it is open.
+/// Open the popup centred under screen x `cx` with its top at `top` (physical), or close it if it is open.
 unsafe fn toggle_tray(cx: i32, top: i32) {
     let Some(popup) = tray(|t| t.popup) else { return };
     if IsWindowVisible(popup).as_bool() {
@@ -1143,8 +1233,8 @@ unsafe fn toggle_tray(cx: i32, top: i32) {
             if !alive { let _ = DestroyIcon(i.icon); }
             alive
         });
-        let w = t.size().0;
-        (t.x, t.y, t.hover) = ((cx - w / 2).clamp(4, GetSystemMetrics(SM_CXSCREEN) - w - 4), top, None);
+        let w = px(t.size().0);
+        (t.x, t.y, t.hover) = ((cx - w / 2).clamp(px(4), GetSystemMetrics(SM_CXSCREEN) - w - px(4)), top, None);
         paint_tray(t);
         t.shown().count() > 0
     });
@@ -1183,7 +1273,7 @@ unsafe fn tray_click(i: usize, mouse: u32) {
 }
 
 unsafe extern "system" fn popup_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+    let (x, y) = lg_xy(lp);
     let set_hover = |k: Option<usize>| {
         tray(|t| {
             if k != t.hover {
@@ -1242,13 +1332,15 @@ unsafe fn announce() {
 const WM_TRAY: u32 = WM_APP + 3;
 static ICON_FILE: &[u8] = include_bytes!("../assets/rbar.ico");
 
-/// The 32px frame of rbar.ico. Its frames are PNGs, which CreateIconFromResourceEx takes as they are.
+/// The frame of rbar.ico for a 32 px icon at the display scaling (the smallest at least that big).
+/// Its frames are PNGs, which CreateIconFromResourceEx takes as they are.
 unsafe fn app_icon() -> Option<HICON> {
     let u32_at = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(ICON_FILE.get(i..i + 4)?.try_into().ok()?)) };
     let n = ICON_FILE.get(4).copied()? as usize;
-    let e = (0..n).map(|k| 6 + 16 * k).find(|&e| ICON_FILE.get(e) == Some(&32))?;
-    let (len, off) = (u32_at(e + 8)? as usize, u32_at(e + 12)? as usize);
-    CreateIconFromResourceEx(ICON_FILE.get(off..off + len)?, true, 0x30000, 32, 32, IMAGE_FLAGS(0)).ok()
+    let size = |e: usize| ICON_FILE.get(e).map_or(0, |&b| if b == 0 { 256 } else { b as i32 }); // 0 means 256
+    let e = (0..n).map(|k| 6 + 16 * k).filter(|&e| size(e) >= px(32)).min_by_key(|&e| size(e))?;
+    let (len, off, s) = (u32_at(e + 8)? as usize, u32_at(e + 12)? as usize, size(e));
+    CreateIconFromResourceEx(ICON_FILE.get(off..off + len)?, true, 0x30000, s, s, IMAGE_FLAGS(0)).ok()
 }
 
 /// Put (or take away) rbar's own icon in the tray; the tray window above relays it to Windows' tray
@@ -1276,11 +1368,11 @@ unsafe fn dock(st: &mut St) {
         cbSize: size_of::<APPBARDATA>() as u32,
         hWnd: st.hwnd,
         uEdge: ABE_TOP,
-        rc: RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: H },
+        rc: RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: px(H) },
         ..zeroed()
     };
     SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-    abd.rc.bottom = abd.rc.top + H;
+    abd.rc.bottom = abd.rc.top + px(H);
     SHAppBarMessage(ABM_SETPOS, &mut abd);
     (st.x, st.y, st.w) = (abd.rc.left, abd.rc.top, abd.rc.right - abd.rc.left);
 }
@@ -1338,8 +1430,8 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
         (Some(Ws(_)), WheelDown) => shift_desktop(1),
         (Some(Task(i)), Left) => activate(st, i),
         (Some(Tray), Left) => {
-            let arrow = st.items.iter().find(|i| i.kind == Tray).map_or(st.w / 2, |i| (i.x0 + i.x1) / 2);
-            toggle_tray(st.x + arrow, st.y + H + 6);
+            let arrow = st.items.iter().find(|i| i.kind == Tray).map_or(st.w / 2, |i| px((i.x0 + i.x1) / 2));
+            toggle_tray(st.x + arrow, st.y + px(H + 6));
         }
         (Some(Wall), Left) => wall::toggle(),
         (Some(Wall), Middle) => shell(&cfg().plugins.wallpaper.dir.clone()),
@@ -1352,8 +1444,8 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
         (Some(Network), Middle) => st.net_alt = !st.net_alt,
         (Some(Battery), Left) => st.bat_alt = !st.bat_alt,
         (Some(Volume), Left) => {
-            let icon = st.items.iter().find(|i| i.kind == Volume).map_or(st.w / 2, |i| (i.x0 + i.x1) / 2);
-            vol::toggle(st.x + icon, st.y + H + 6);
+            let icon = st.items.iter().find(|i| i.kind == Volume).map_or(st.w / 2, |i| px((i.x0 + i.x1) / 2));
+            vol::toggle(st.x + icon, st.y + px(H + 6));
         }
         (Some(Volume), Right) => {
             combo(&[VK_VOLUME_MUTE]);
@@ -1363,7 +1455,7 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
         (Some(Volume), WheelDown) => combo(&[VK_VOLUME_DOWN]),
         (Some(Clock), Left) => shell("ms-actioncenter:"),
         (Some(Clock), Middle) => st.clock_alt = !st.clock_alt,
-        (Some(Control), Left) => cc::toggle(st.x + st.w - 8, st.y + H + 8),
+        (Some(Control), Left) => cc::toggle(st.x + st.w - px(8), st.y + px(H + 8)),
         (Some(Lang), Left) => switch_lang(),
         (Some(Media), Left) => media::send(media::Cmd::Toggle, st.hwnd),
         (Some(Media), Middle) => media::send(media::Cmd::Switch(1), st.hwnd),
@@ -1406,8 +1498,8 @@ unsafe fn menu(h: HWND) {
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let x = (lp.0 & 0xffff) as i16 as i32;
-    let hit = |st: &St, x: i32| st.items.iter().find(|i| x >= i.x0 && x < i.x1).map(|i| i.kind);
+    let x = (lp.0 & 0xffff) as i16 as i32; // physical: client x, or screen x for the wheel
+    let hit = |st: &St, x: i32| { let x = lg(x); st.items.iter().find(|i| x >= i.x0 && x < i.x1).map(|i| i.kind) };
     match msg {
         WM_TIMER => { with(|st| tick(st)); }
         WM_HOTKEY if wp.0 == 2 => search::toggle(), // Alt+Space
@@ -1515,6 +1607,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 
 fn main() {
     unsafe {
+        init_scale(); // first, for every mode: `rbar --apps` caches its icons at the scaled size too
         // `rbar --pick folder|file`: the settings window's path picker, in its own short-lived process
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).is_some_and(|a| a == "--pick") { return prefs::pick_main(args.get(2).map_or("file", |s| s.as_str())) }
@@ -1535,8 +1628,8 @@ fn main() {
         RegisterClassW(&class);
         let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("rbar"), w!("rbar"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None) else { return };
 
-        let font = |face: PCWSTR, px: i32, weight: i32| {
-            CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face)
+        let font = |face: PCWSTR, size: i32, weight: i32| {
+            CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face)
         };
         let fonts = [
             font(w!("Segoe UI Variable Text"), 12, 600),
@@ -1692,6 +1785,28 @@ mod tests {
         assert_eq!(hm(14, 5, false), "2:05 PM");
         assert_eq!(hm(0, 30, false), "12:30 AM");
         assert_eq!(hm(12, 0, false), "12:00 PM");
+    }
+
+    #[test]
+    fn scaling_rounds_the_same_way_everywhere() {
+        let at = |s: f32| [0, 1, 2, 3, 4, 36].map(|v| px_at(v, s));
+        assert_eq!(at(1.0), [0, 1, 2, 3, 4, 36]);
+        assert_eq!(at(1.25), [0, 1, 3, 4, 5, 45]); // halves round up: 2.5 -> 3
+        assert_eq!(at(1.5), [0, 2, 3, 5, 6, 54]);
+        assert_eq!(at(1.75), [0, 2, 4, 5, 7, 63]);
+        for v in -50..3000 { assert_eq!((px_at(v, 1.0), lg_at(v, 1.0)), (v, v)) } // 100%: untouched
+        for s in [1.25, 1.5, 1.75, 2.0, 120.0 / 96.0 * 1.1] {
+            for v in -100..4000 {
+                assert!(px_at(v + 1, s) > px_at(v, s), "{s}: logical {v} has no physical pixel");
+                assert_eq!(lg_at(px_at(v, s), s), v, "{s}: an edge drawn at {v} hit-tests elsewhere");
+            }
+            for p in -100..7000 {
+                let v = lg_at(p, s);
+                assert!(px_at(v, s) <= p && p < px_at(v + 1, s), "{s}: physical {p} lands in logical {v}");
+            }
+            // the islands' round bottom corners end exactly on the bar's bottom edge, no seam under them
+            if [1.25, 1.5, 1.75, 2.0].contains(&s) { assert_eq!(px_at(RAIL, s) as f32 + 2.0 * R * s, px_at(H, s) as f32) }
+        }
     }
 
     #[test]

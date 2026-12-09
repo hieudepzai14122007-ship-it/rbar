@@ -1,6 +1,7 @@
 //! Store (packaged) apps, which have no Start Menu shortcut: a short-lived `rbar --apps` lists
-//! shell:AppsFolder and caches names and 32x32 icons in %LOCALAPPDATA%\rbar\apps\, so the shell's
-//! folder and imaging machinery never loads into the bar. The bar only reads that cache.
+//! shell:AppsFolder and caches names and 32 px icons (scaled with the display) in
+//! %LOCALAPPDATA%\rbar\apps\, so the shell's folder and imaging machinery never loads into the
+//! bar. The bar only reads that cache.
 
 use super::*;
 use serde::Serialize;
@@ -8,8 +9,7 @@ use std::{collections::{HashMap, HashSet}, path::PathBuf};
 use windows::Win32::{Foundation::PROPERTYKEY, System::Com::StructuredStorage::{PropVariantClear, PropVariantToBSTR}, UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow}};
 
 pub(crate) const WM_APPS: u32 = WM_APP + 8; // posted to the bar when `rbar --apps` has rewritten the cache
-const SIZE_PX: i32 = 32;
-const BYTES: usize = (SIZE_PX * SIZE_PX * 4) as usize;
+const SIZE_PX: i32 = 32; // logical: the cache holds px(SIZE_PX) square icons, sharp in the search at any scale
 // System.AppUserModel.ID (propkey.h), here rather than pulling in the EnhancedStorage bindings for one key
 const PKEY_APP_ID: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5 };
 
@@ -71,35 +71,44 @@ fn unpremultiply(px: &[u8]) -> Vec<u8> {
     }).collect()
 }
 
-fn header() -> BITMAPINFO {
+/// A 32-bit `n` x `n` bitmap.
+fn header(n: i32) -> BITMAPINFO {
     // top-down (negative height), so rows come out in reading order whatever the source bitmap is
-    BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: SIZE_PX, biHeight: -SIZE_PX, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() }
+    BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: n, biHeight: -n, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() }
 }
 
-/// The premultiplied BGRA pixels of a 32x32 bitmap, which is deleted.
-unsafe fn bitmap_pixels(bmp: HBITMAP) -> Option<Vec<u8>> {
+/// The side of a square 32-bit image `len` bytes long; None if it isn't one. The cache's files say
+/// their size this way, so one written at another display scaling still loads (just less sharp).
+fn side(len: usize) -> Option<i32> {
+    let n = ((len / 4) as f64).sqrt().round() as i32;
+    (n > 0 && n as usize * n as usize * 4 == len).then_some(n)
+}
+
+/// The premultiplied BGRA pixels of an `n` x `n` bitmap, which is deleted.
+unsafe fn bitmap_pixels(bmp: HBITMAP, n: i32) -> Option<Vec<u8>> {
     let mut bm = BITMAP::default();
     let got = GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut BITMAP as *mut c_void));
-    let mut px = vec![0u8; BYTES];
-    // ponytail: anything but exactly 32x32 is skipped (GetImage scales icons to the size asked for)
-    let n = if got != 0 && bm.bmWidth == SIZE_PX && bm.bmHeight.abs() == SIZE_PX {
-        let mut bi = header();
+    let mut px = vec![0u8; (n * n * 4) as usize];
+    // ponytail: anything but exactly n x n is skipped (GetImage scales icons to the size asked for)
+    let rows = if got != 0 && bm.bmWidth == n && bm.bmHeight.abs() == n {
+        let mut bi = header(n);
         let dc = GetDC(None);
-        let n = GetDIBits(dc, bmp, 0, SIZE_PX as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
+        let rows = GetDIBits(dc, bmp, 0, n as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
         ReleaseDC(None, dc);
-        n
+        rows
     } else { 0 };
     let _ = DeleteObject(bmp.into());
-    (n == SIZE_PX).then(|| { premultiply(&mut px); px })
+    (rows == n).then(|| { premultiply(&mut px); px })
 }
 
-/// An icon from cached premultiplied pixels.
+/// An icon from cached premultiplied pixels (a square image).
 unsafe fn make_icon(px: &[u8]) -> Option<HICON> {
+    let n = side(px.len())?;
     let mut bits: *mut c_void = std::ptr::null_mut();
-    let color = CreateDIBSection(None, &header(), DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-    std::ptr::copy_nonoverlapping(unpremultiply(px).as_ptr(), bits as *mut u8, BYTES);
-    let zeros = [0u8; (SIZE_PX * SIZE_PX / 8) as usize]; // 1 bpp mask, rows already WORD-aligned; alpha rules anyway
-    let mask = CreateBitmap(SIZE_PX, SIZE_PX, 1, 1, Some(zeros.as_ptr() as *const c_void));
+    let color = CreateDIBSection(None, &header(n), DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+    std::ptr::copy_nonoverlapping(unpremultiply(px).as_ptr(), bits as *mut u8, px.len());
+    let zeros = vec![0u8; ((n + 15) / 16 * 2 * n) as usize]; // 1 bpp mask, WORD-aligned rows; alpha rules anyway
+    let mask = CreateBitmap(n, n, 1, 1, Some(zeros.as_ptr() as *const c_void));
     let icon = CreateIconIndirect(&ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color });
     // the icon holds its own copies
     let _ = DeleteObject(color.into());
@@ -115,7 +124,7 @@ thread_local!(static ICONS: RefCell<HashMap<String, HICON>> = RefCell::new(HashM
 pub(crate) fn icon(aumid: &str) -> Option<HICON> {
     let key = aumid.to_lowercase();
     if let Some(i) = ICONS.with(|m| m.try_borrow().ok().and_then(|m| m.get(&key).copied())) { return Some(i) }
-    let px = std::fs::read(dir().join(icon_file(aumid))).ok().filter(|p| p.len() == BYTES)?;
+    let px = std::fs::read(dir().join(icon_file(aumid))).ok()?;
     let icon = unsafe { make_icon(&px)? };
     ICONS.with(|m| m.try_borrow_mut().ok().map(|mut m| m.insert(key, icon)));
     Some(icon)
@@ -180,9 +189,10 @@ pub(crate) unsafe fn main() {
         let (Some(name), Some(aumid)) = (display(&item, SIGDN_NORMALDISPLAY), display(&item, SIGDN_PARENTRELATIVEPARSING)) else { continue };
         if !is_aumid(&aumid) || !seen.insert(aumid.to_lowercase()) { continue }
         let file = icon_file(&aumid);
+        let n = px(SIZE_PX);
         let px = item.cast::<IShellItemImageFactory>().ok()
-            .and_then(|f| f.GetImage(SIZE { cx: SIZE_PX, cy: SIZE_PX }, SIIGBF_ICONONLY).ok())
-            .and_then(|b| bitmap_pixels(b));
+            .and_then(|f| f.GetImage(SIZE { cx: n, cy: n }, SIIGBF_ICONONLY).ok())
+            .and_then(|b| bitmap_pixels(b, n));
         let p = dir.join(&file);
         // most icons are unchanged since last time: leave those files alone
         let ok = px.is_some_and(|px| std::fs::read(&p).ok().as_deref() == Some(&px[..]) || write_atomic(&p, &px).is_ok());
@@ -230,6 +240,12 @@ mod tests {
         assert_eq!(from_json(&to_json(&apps)), apps);
         assert_eq!(from_json("not json"), vec![]);
         assert_eq!(from_json("[{\"name\":\"a\"}]"), vec![]); // a missing field: no index rather than a wrong one
+    }
+
+    #[test]
+    fn cached_icons_are_square() {
+        assert_eq!([32 * 32 * 4, 40 * 40 * 4, 48 * 48 * 4, 56 * 56 * 4].map(side), [Some(32), Some(40), Some(48), Some(56)]);
+        assert_eq!([0, 4 * 4 * 4 + 4, 32 * 32 * 4 - 1].map(side), [None, None, None]);
     }
 
     #[test]
