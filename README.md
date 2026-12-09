@@ -3,6 +3,17 @@
 A lightweight top bar for Windows 11, written in Rust on plain Win32. One layered window drawn in
 software, no web view and no runtime: the release build is a single ~550 KB exe.
 
+![rbar on a 1920 px wide screen (mockup)](docs/bar.png)
+
+| Left island | Right island |
+| --- | --- |
+| ![Launcher, workspaces and taskbar (mockup)](docs/bar-left.png) | ![Media, language, tray, wallpaper, quota, network, battery, volume, clock and control centre (mockup)](docs/bar-right.png) |
+
+<sub>**Mockup, not a screenshot.** It is drawn from rbar's own layout code (bar height, island
+shape, paddings, colours and the default plugin order) at 200% scaling. Inter and Microsoft's
+Fluent System Icons stand in for Segoe UI Variable and Segoe Fluent Icons, the taskbar icons are
+placeholders, and the song is made up.</sub>
+
 Everything on the bar is a **plugin**. Pick which plugins sit on the left and right islands, and in
 what order, by dragging them around in the settings window.
 
