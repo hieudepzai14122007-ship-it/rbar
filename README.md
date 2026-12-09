@@ -19,6 +19,17 @@ what order, by dragging them around in the settings window.
 
 ![Settings: layout tab](docs/settings-layout.png)
 
+## Install
+
+Download `rbar.exe` from the [latest release](https://github.com/hieudepzai14122007-ship-it/rbar/releases/latest),
+put it anywhere (for example `%LOCALAPPDATA%\Programs\rbar\`) and run it. There is no installer and nothing
+else to install. To start it with Windows, turn on *Start with Windows* in the General tab of the settings.
+
+The exe isn't code-signed, so the first time you run it Windows SmartScreen may say it "protected your PC":
+click *More info*, then *Run anyway*. Some antivirus tools may also flag it, because it registers hotkeys,
+starts with Windows and reads other apps' windows (for the taskbar). To check it yourself, build it from source
+(see [Build](#build)).
+
 ## Plugins
 
 | Plugin | On the bar | Click |
@@ -67,7 +78,7 @@ what you want to change:
   "plugins": {
     "launcher":  { "hotkey": "Alt+Space" },
     "wallpaper": { "dir": "C:\\Users\\you\\Pictures\\Wallpapers", "hotkey": "Alt+E" },
-    "quota":     { "script": "C:\\Tools\\claude-quota\\fetch-usage.ps1" },
+    "quota":     { "script": "C:\\Tools\\rbar\\claude-quota.ps1" },
     "clock":     { "h24": true, "date": false },
     "network":   { "name": false }
   }
@@ -109,8 +120,11 @@ with Windows, turn on *Start with Windows* in the General tab.
 
 ## Notes
 
-- The Claude quota plugin reads `%TEMP%\claude-quota.json`, which an external PowerShell script
-  (the `quota.script` setting) refreshes once a minute.
+- The Claude quota plugin is optional and starts in *Available*. It shows your Claude plan's usage
+  from `%TEMP%\claude-quota.json`, which a PowerShell script (the `quota.script` setting) refreshes
+  once a minute. Use [`extras/claude-quota.ps1`](extras/claude-quota.ps1) (also attached to each
+  release): it needs [Claude Code](https://claude.com/claude-code) logged in and calls the same
+  unofficial usage endpoint as Claude Code's `/usage`, so it may stop working without notice.
 - Workspaces follow komorebi while it runs (rbar subscribes to it over a named pipe) and Windows'
   virtual desktops otherwise. Windows has no public API to switch desktops, so rbar presses
   <kbd>Ctrl</kbd>+<kbd>Win</kbd>+<kbd>←</kbd>/<kbd>→</kbd> for you.
@@ -128,3 +142,7 @@ with Windows, turn on *Start with Windows* in the General tab.
 - Store apps reach the launcher and the taskbar through a cache in `%LOCALAPPDATA%\rbar\apps\`
   (names and icons), which a short-lived `rbar --apps` process rebuilds from `shell:AppsFolder`
   at startup and when the search opens with a cache over 10 minutes old.
+
+## License
+
+[MIT](LICENSE)

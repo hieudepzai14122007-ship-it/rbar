@@ -2,6 +2,9 @@
 name = "rbar"
 version = "0.1.0"
 edition = "2021"
+description = "A lightweight plugin-based top bar for Windows 11"
+license = "MIT"
+repository = "https://github.com/hieudepzai14122007-ship-it/rbar"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

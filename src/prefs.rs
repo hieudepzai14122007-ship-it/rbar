@@ -849,12 +849,12 @@ mod tests {
     #[test]
     fn available_is_every_plugin_off_the_bar() {
         let s = settings::Settings::default();
-        assert_eq!(zones(&s)[2], ["stats"]);
+        assert_eq!(zones(&s)[2], ["stats", "quota"]);
         let mut s2 = s.clone();
         s2.plugins.scripts.insert("weather".into(), Default::default());
-        assert_eq!(zones(&s2)[2], ["stats", "script:weather"]);
+        assert_eq!(zones(&s2)[2], ["stats", "quota", "script:weather"]);
         assert_eq!(info("script:weather").0, "weather");
-        assert!(PLUGINS.iter().all(|p| s.has(p.0) || p.0 == "stats"));
+        assert!(PLUGINS.iter().all(|p| s.has(p.0) || matches!(p.0, "stats" | "quota")));
     }
 
     #[test]

@@ -56,7 +56,7 @@ impl Default for Settings {
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
         Settings {
             left: ids(&["launcher", "workspaces", "taskbar"]),
-            right: ids(&["media", "lang", "tray", "wallpaper", "quota", "network", "battery", "volume", "clock", "control"]),
+            right: ids(&["media", "lang", "tray", "wallpaper", "network", "battery", "volume", "clock", "control"]),
             accent: "#4cc2ff".into(),
             plugins: Plugins::default(),
         }
@@ -66,8 +66,8 @@ impl Default for Plugins {
     fn default() -> Self {
         Plugins {
             launcher: Launcher { hotkey: "Alt+Space".into() },
-            wallpaper: Wallpaper { dir: r"C:\Users\admin\OneDrive\Pictures\Smol Folder".into(), hotkey: "Alt+E".into() },
-            quota: Quota { script: r"C:\Tools\claude-quota\fetch-usage.ps1".into() },
+            wallpaper: Wallpaper { dir: format!(r"{}\Pictures", std::env::var("USERPROFILE").unwrap_or_default()), hotkey: "Alt+E".into() },
+            quota: Quota { script: String::new() },
             clock: Clock::default(),
             network: Network::default(),
             scripts: BTreeMap::new(),
@@ -211,9 +211,12 @@ mod tests {
     }
 
     #[test]
-    fn defaults_cover_every_plugin_but_stats() {
+    fn defaults_cover_every_plugin_but_stats_and_quota() {
         let s = Settings::default();
-        assert!(crate::prefs::PLUGINS.iter().all(|p| s.has(p.0) == (p.0 != "stats")));
+        assert!(crate::prefs::PLUGINS.iter().all(|p| s.has(p.0) == !matches!(p.0, "stats" | "quota")));
+        // nothing machine-specific in the defaults
+        assert!(s.plugins.quota.script.is_empty());
+        assert!(s.plugins.wallpaper.dir.ends_with(r"\Pictures"));
         assert_eq!(s.accent(), 0x4cc2ff);
         assert_eq!(Settings { accent: "nope".into(), ..s }.accent(), 0x4cc2ff);
     }
