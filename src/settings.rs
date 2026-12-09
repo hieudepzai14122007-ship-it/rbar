@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{LazyLock, Mutex, RwLock, RwLockReadGuard},
+    sync::{atomic::{AtomicBool, Ordering::Relaxed}, LazyLock, Mutex, RwLock, RwLockReadGuard},
     time::SystemTime,
 };
 
@@ -87,12 +87,18 @@ fn hex(s: &str) -> Option<u32> {
 
 static CFG: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
 static SEEN: Mutex<Option<SystemTime>> = Mutex::new(None);
+/// settings.json on disk doesn't parse (we run on the defaults or the last good settings meanwhile).
+static BROKEN: AtomicBool = AtomicBool::new(false);
 
 /// The current settings. Don't hold the guard across a call to `update`.
 pub(crate) fn cfg() -> RwLockReadGuard<'static, Settings> { CFG.read().unwrap_or_else(|e| e.into_inner()) }
 
 fn appdata(name: &str) -> PathBuf { PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("rbar").join(name) }
 pub(crate) fn file() -> PathBuf { appdata("settings.json") }
+/// Where a settings.json that doesn't parse is kept before rbar writes a new one.
+pub(crate) fn broken_copy() -> PathBuf { appdata("settings.json.broken") }
+/// True while settings.json can't be read: the next save keeps it as `broken_copy()` first.
+pub(crate) fn broken() -> bool { BROKEN.load(Relaxed) }
 /// Where "Sys Stats on" used to be remembered, before settings.json.
 fn old_stats_marker() -> PathBuf { PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("rbar-sysstats") }
 
@@ -100,11 +106,15 @@ fn modified() -> Option<SystemTime> { file().metadata().and_then(|m| m.modified(
 
 /// Parse settings.json; anything unreadable falls back to the defaults (the file is left alone).
 fn parse(text: &str) -> Settings { serde_json::from_str(text).unwrap_or_default() }
+fn parses(text: &str) -> bool { serde_json::from_str::<Settings>(text).is_ok() }
 
 /// Read the file, creating it with the defaults (and the old Sys Stats marker folded in) if missing.
 pub(crate) fn load() {
     let s = match std::fs::read_to_string(file()) {
-        Ok(text) => parse(&text),
+        Ok(text) => {
+            BROKEN.store(!parses(&text), Relaxed);
+            parse(&text)
+        }
         Err(_) => {
             let mut s = Settings::default();
             if old_stats_marker().exists() {
@@ -123,11 +133,11 @@ pub(crate) fn load() {
 pub(crate) fn reload_if_changed() -> bool {
     let now = modified();
     if now == *SEEN.lock().unwrap_or_else(|e| e.into_inner()) { return false }
-    // A typo mid-edit, or an editor's half-written save: keep the settings we have. Falling back to
-    // the defaults here would also let the next change in the settings window write them over the file.
-    if std::fs::read_to_string(file()).is_ok_and(|text| serde_json::from_str::<Settings>(&text).is_err()) {
+    // A typo mid-edit, or an editor's half-written save: keep the settings we have (not the defaults).
+    // True all the same, so the settings window shows the file can't be read.
+    if std::fs::read_to_string(file()).is_ok_and(|text| !parses(&text)) {
         *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = now;
-        return false;
+        return !BROKEN.swap(true, Relaxed);
     }
     let before = cfg().clone();
     load();
@@ -136,6 +146,8 @@ pub(crate) fn reload_if_changed() -> bool {
 
 fn write(s: &Settings) {
     let _ = std::fs::create_dir_all(file().parent().unwrap_or(&file()));
+    // never write over a file the user is still fixing: keep their version next to it
+    if BROKEN.swap(false, Relaxed) { let _ = std::fs::copy(file(), broken_copy()); }
     if let Ok(text) = serde_json::to_string_pretty(s) { let _ = std::fs::write(file(), text); }
 }
 
@@ -183,6 +195,8 @@ mod tests {
         assert_eq!(s.plugins.wallpaper, Wallpaper::default()); // sibling plugin untouched
         assert_eq!(s.left, Settings::default().left);
         assert_eq!(parse("not json"), Settings::default());
+        assert!(!parses("not json") && !parses("") && !parses(r#"{"plugins":{"clock":{"h24":"yes"}}}"#)); // wrong type
+        assert!(parses("{}") && parses(r#"{"left":[],"unknown":1}"#));
         let s = parse(r#"{"plugins":{"scripts":{"w":{"cmd":"echo hi"}}}}"#);
         assert_eq!(s.plugins.scripts["w"], Script { cmd: "echo hi".into(), every: 60, click: String::new() });
     }

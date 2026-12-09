@@ -63,6 +63,7 @@ const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 static SHELLHOOK: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static KOMOREBI_UP: AtomicBool = AtomicBool::new(false);
+static KOMOREBI_MON: AtomicU32 = AtomicU32::new(0); // komorebi's index for the monitor whose workspaces the dots show
 
 mod cc;
 mod media;
@@ -308,12 +309,18 @@ struct Monitor { size: KRect, workspaces: Ring<IgnoredAny> }
 #[derive(Deserialize)]
 struct KRect { left: i32, top: i32 }
 
-/// (workspace count, focused index) of the primary monitor from one notification line.
-fn parse_ws(line: &str) -> Option<(usize, usize)> {
+/// (workspace count, focused index, komorebi's monitor index) of the primary monitor from one notification line.
+fn parse_ws(line: &str) -> Option<(usize, usize, usize)> {
     let n: Notification = serde_json::from_str(line).ok()?;
     let mons = n.state.monitors.elements;
-    let m = mons.iter().find(|m| m.size.left == 0 && m.size.top == 0).or(mons.first())?;
-    Some((m.workspaces.elements.len(), m.workspaces.focused))
+    let i = mons.iter().position(|m| m.size.left == 0 && m.size.top == 0).unwrap_or(0);
+    let m = mons.get(i)?;
+    Some((m.workspaces.elements.len(), m.workspaces.focused, i))
+}
+
+/// Focus workspace `ws` on the bar's monitor (plain focus-workspace would act on the focused monitor).
+fn komorebi_focus(ws: usize) {
+    komorebic(&["focus-monitor-workspace", &KOMOREBI_MON.load(Relaxed).to_string(), &ws.to_string()]);
 }
 
 fn komorebic(args: &[&str]) {
@@ -344,7 +351,10 @@ fn komorebi_thread(hwnd: isize) {
         KOMOREBI_UP.store(true, Relaxed);
         for line in BufReader::new(&*file).lines() {
             let Ok(line) = line else { break };
-            if let Some((count, focused)) = parse_ws(&line) { post(count, focused) }
+            if let Some((count, focused, mon)) = parse_ws(&line) {
+                KOMOREBI_MON.store(mon as u32, Relaxed);
+                post(count, focused);
+            }
         }
         KOMOREBI_UP.store(false, Relaxed);
         unsafe { let _ = DisconnectNamedPipe(pipe); }
@@ -1289,9 +1299,10 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
         // open the Windows equivalents here.
         (Some(Launch), Left) => search::toggle(),
         (Some(Launch), Middle) => combo(&[VK_LWIN, VK_S]), // Windows' own search
-        (Some(Ws(i)), Left) if KOMOREBI_UP.load(Relaxed) => komorebic(&["focus-workspace", &i.to_string()]),
-        (Some(Ws(_)), WheelUp) if KOMOREBI_UP.load(Relaxed) => komorebic(&["cycle-workspace", "previous"]),
-        (Some(Ws(_)), WheelDown) if KOMOREBI_UP.load(Relaxed) => komorebic(&["cycle-workspace", "next"]),
+        (Some(Ws(i)), Left) if KOMOREBI_UP.load(Relaxed) => komorebi_focus(i),
+        // the neighbours on the bar's monitor, wrapping round like cycle-workspace
+        (Some(Ws(_)), WheelUp) if KOMOREBI_UP.load(Relaxed) => komorebi_focus((st.ws.1 + st.ws.0.max(1) - 1) % st.ws.0.max(1)),
+        (Some(Ws(_)), WheelDown) if KOMOREBI_UP.load(Relaxed) => komorebi_focus((st.ws.1 + 1) % st.ws.0.max(1)),
         (Some(Ws(i)), Left) => shift_desktop(i as isize - st.ws.1 as isize),
         (Some(Ws(_)), WheelUp) => shift_desktop(-1),
         (Some(Ws(_)), WheelDown) => shift_desktop(1),
@@ -1334,16 +1345,24 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
     false
 }
 
+/// One bit per hotkey id (1 << id) that Windows refused at the last registration.
+static HOTKEYS_FAILED: AtomicU32 = AtomicU32::new(0);
+fn hotkey_failed(id: i32) -> bool { HOTKEYS_FAILED.load(Relaxed) & 1 << id != 0 }
+
 /// (Re)register the wallpaper picker (id 1) and search (id 2) hotkeys from the settings.
-/// An empty or unreadable one is left off.
+/// An empty or unreadable one is left off; one that Windows refuses is noted in HOTKEYS_FAILED.
 unsafe fn register_hotkeys(h: HWND) {
     let s = cfg().plugins.clone();
-    for (id, key) in [(1, &s.wallpaper.hotkey), (2, &s.launcher.hotkey)] {
-        let _ = UnregisterHotKey(Some(h), id);
+    let keys = [(1, &s.wallpaper.hotkey), (2, &s.launcher.hotkey)];
+    // free both first, so swapping the two combinations doesn't find the other one still held
+    for (id, _) in keys { let _ = UnregisterHotKey(Some(h), id); }
+    let mut failed = 0;
+    for (id, key) in keys {
         if let Some((mods, vk)) = settings::hotkey(key) {
-            let _ = RegisterHotKey(Some(h), id, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk);
+            if RegisterHotKey(Some(h), id, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk).is_err() { failed |= 1 << id }
         }
     }
+    HOTKEYS_FAILED.store(failed, Relaxed);
 }
 
 unsafe fn menu(h: HWND) {
@@ -1549,7 +1568,7 @@ mod tests {
         let line = r#"{"event":{"type":"FocusWorkspaceNumber","content":2},"state":{"is_paused":false,"monitors":{"elements":[
             {"name":"side","size":{"left":-1366,"top":110,"right":1366,"bottom":768},"workspaces":{"elements":[{"name":"a"},{}],"focused":0}},
             {"name":"main","size":{"left":0,"top":0,"right":1920,"bottom":1080},"workspaces":{"elements":[{},{},{}],"focused":2}}],"focused":1}}}"#;
-        assert_eq!(parse_ws(&line.replace('\n', "")), Some((3, 2)));
+        assert_eq!(parse_ws(&line.replace('\n', "")), Some((3, 2, 1))); // "main" is komorebi's monitor 1
         assert_eq!(parse_ws("not json"), None);
     }
 

@@ -65,6 +65,8 @@ struct Cc {
 }
 
 thread_local!(static CC: RefCell<Option<Cc>> = const { RefCell::new(None) });
+// set while click() holds the state outside CC (a menu is open): the panel exists, don't build another
+thread_local!(static LENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 fn cc<T>(f: impl FnOnce(&mut Cc) -> T) -> Option<T> {
     CC.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.as_mut().map(f)))
@@ -438,7 +440,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 // menus inside click() need the state unborrowed, so take it out first
                 None => if let Some(Some(hit)) = cc(|c| at(c)) {
                     if let Some(mut c) = CC.with(|s| s.borrow_mut().take()) {
+                        LENT.set(true);
                         click(&mut c, hit);
+                        LENT.set(false);
                         CC.with(|s| *s.borrow_mut() = Some(c));
                     }
                 },
@@ -476,6 +480,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 
 /// Open the panel with its top-right corner at (right, top), or close it if it is open.
 pub(crate) unsafe fn toggle(right: i32, top: i32) {
+    if LENT.get() { return } // open, with a menu up
     if CC.with(|s| s.borrow().is_none()) {
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("rbar-cc"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..zeroed() };

@@ -71,9 +71,12 @@ struct Prefs {
     press: Option<(usize, i32, i32)>, // chip pressed, and where; becomes a drag after a few pixels
     drag: Option<Drag>,
     recording: bool, // the hotkey box is waiting for keys
+    clash: Option<String>, // while recording: the combination just pressed belongs to the other hotkey
 }
 
 thread_local!(static PREFS: RefCell<Option<Prefs>> = const { RefCell::new(None) });
+// set while click() holds the state outside PREFS (a menu is open): the window exists, don't build another
+thread_local!(static LENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 fn prefs<T>(f: impl FnOnce(&mut Prefs) -> T) -> Option<T> {
     PREFS.with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.as_mut().map(f)))
@@ -142,6 +145,21 @@ fn hotkey_name(ctrl: bool, alt: bool, shift: bool, win: bool, vk: u32) -> Option
     let mods: Vec<&str> = [(ctrl, "Ctrl"), (alt, "Alt"), (shift, "Shift"), (win, "Win")].into_iter().filter(|m| m.0).map(|m| m.1).collect();
     if mods.is_empty() && !(0x70..=0x87).contains(&vk) { return None }
     Some(mods.into_iter().chain([key.as_str()]).collect::<Vec<_>>().join("+"))
+}
+
+/// The other hotkey's name when it already is `keys` (the launcher's box asks about the wallpaper one,
+/// and the other way round): Windows gives a combination to one hotkey only.
+fn clash(s: &settings::Settings, launcher: bool, keys: &str) -> Option<&'static str> {
+    let (other, name) = if launcher { (&s.plugins.wallpaper.hotkey, "wallpaper picker") } else { (&s.plugins.launcher.hotkey, "search") };
+    let k = settings::hotkey(keys);
+    (k.is_some() && k == settings::hotkey(other)).then_some(name)
+}
+
+/// Why hotkey `id` (1 wallpaper picker, 2 search) isn't working, when Windows refused it.
+fn hotkey_problem(s: &settings::Settings, id: i32) -> Option<String> {
+    if !hotkey_failed(id) { return None }
+    let keys = if id == 2 { &s.plugins.launcher.hotkey } else { &s.plugins.wallpaper.hotkey };
+    Some(clash(s, id == 2, keys).map_or("Taken by another app".into(), |other| format!("Already the {other} hotkey")))
 }
 
 // ---------------------------------------------------------------- start with Windows
@@ -279,15 +297,19 @@ unsafe fn paint(p: &mut Prefs) {
     // footer: status on the left, "Edit settings.json" on the right
     k.pill(1, W - 1, FOOT, FOOT + 1, 0.5, LINE);
     let cy = FOOT + 27;
-    let (g, gc, msg) = if p.drag.is_some() {
-        ('\u{E7C2}', accent, "Release to drop \u{B7} Esc to cancel")
+    let (g, gc, msg, mc) = if p.drag.is_some() {
+        ('\u{E7C2}', accent, "Release to drop \u{B7} Esc to cancel", MUTED)
+    } else if let Some(c) = p.clash.as_deref().filter(|_| p.recording) {
+        ('\u{E7BA}', RED, c, RED)
     } else if p.recording {
-        ('\u{E765}', accent, "Press the new key combination \u{B7} Esc to cancel \u{B7} Backspace turns it off")
+        ('\u{E765}', accent, "Press the new key combination \u{B7} Esc to cancel \u{B7} Backspace turns it off", MUTED)
+    } else if settings::broken() {
+        ('\u{E7BA}', RED, "settings.json has an error, so the bar keeps its last good settings", RED)
     } else {
-        ('\u{E73E}', OK, "Changes save automatically")
+        ('\u{E73E}', OK, "Changes save automatically", MUTED)
     };
     label(dc, F_SMALL, 20, cy, &g.to_string(), gc, false);
-    cc::label_fit(dc, F_TEXT, 40, W - 200, cy, msg, MUTED);
+    cc::label_fit(dc, F_TEXT, 40, W - 200, cy, msg, mc);
     let rc = button(&mut k, W - 12, cy, Some('\u{E70F}'), "Edit settings.json", if hov(Hit::EditFile) { CHIP_HOVER } else { CHIP }, FG);
     hits.push((rc, Hit::EditFile));
 
@@ -379,9 +401,10 @@ unsafe fn path_field(k: &mut Canvas, y: i32, title: &str, path: &str, hot: bool)
     RECT { left: x0, top: y + 12, right: x1, bottom: y + 46 }
 }
 
-/// The hotkey box: key caps, or "Press keys..." while recording.
-unsafe fn hotkey_field(k: &mut Canvas, y: i32, title: &str, keys: &str, recording: bool, hot: bool, accent: u32) -> RECT {
+/// The hotkey box: key caps, or "Press keys..." while recording. `problem`: why it doesn't work.
+unsafe fn hotkey_field(k: &mut Canvas, y: i32, title: &str, keys: &str, recording: bool, hot: bool, problem: Option<&str>) -> RECT {
     let dc = k.dc;
+    let accent = cfg().accent();
     let (x0, x1) = (PANEL.0 + 16, PANEL.1 - 16);
     label(dc, F_TEXT11, x0, y, title, MUTED, false);
     if recording { boxed(k, x0, x1, y + 12, y + 46, 8.0, accent, CHIP) } else { k.pill(x0, x1, y + 12, y + 46, 8.0, if hot { CHIP_HOVER } else { CHIP }) }
@@ -402,8 +425,8 @@ unsafe fn hotkey_field(k: &mut Canvas, y: i32, title: &str, keys: &str, recordin
             label(dc, F_TEXT11, x + w / 2, cy, key, FG, true);
             x += w + 4;
         }
-        let hint = "Click to change";
-        label(dc, F_TEXT11, x1 - 12 - measure(dc, F_TEXT11, hint), cy, hint, MUTED, false);
+        let (hint, color) = problem.map_or(("Click to change", MUTED), |p| (p, RED));
+        label(dc, F_TEXT11, x1 - 12 - measure(dc, F_TEXT11, hint), cy, hint, color, false);
     }
     RECT { left: x0, top: y + 12, right: x1, bottom: y + 46 }
 }
@@ -445,11 +468,11 @@ unsafe fn options_panel(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits:
         "wallpaper" => {
             let rc = path_field(k, y, "Wallpaper folder", &s.plugins.wallpaper.dir, hov(Hit::Opt(Opt::Folder)));
             hits.push((rc, Hit::Opt(Opt::Folder)));
-            let rc = hotkey_field(k, y + 84, "Picker hotkey", &s.plugins.wallpaper.hotkey, p.recording, hov(Hit::Opt(Opt::Hotkey)), accent);
+            let rc = hotkey_field(k, y + 84, "Picker hotkey", &s.plugins.wallpaper.hotkey, p.recording, hov(Hit::Opt(Opt::Hotkey)), hotkey_problem(s, 1).as_deref());
             hits.push((rc, Hit::Opt(Opt::Hotkey)));
         }
         "launcher" => {
-            let rc = hotkey_field(k, y, "Search hotkey", &s.plugins.launcher.hotkey, p.recording, hov(Hit::Opt(Opt::Hotkey)), accent);
+            let rc = hotkey_field(k, y, "Search hotkey", &s.plugins.launcher.hotkey, p.recording, hov(Hit::Opt(Opt::Hotkey)), hotkey_problem(s, 2).as_deref());
             hits.push((rc, Hit::Opt(Opt::Hotkey)));
         }
         "quota" => {
@@ -577,7 +600,7 @@ unsafe fn click(p: &mut Prefs, h: Hit) {
                 Opt::Date => settings::update(|s| s.plugins.clock.date = !s.plugins.clock.date),
                 Opt::Folder | Opt::Script => return ask_path(p.win, o),
                 Opt::Hotkey => {
-                    p.recording = true;
+                    (p.recording, p.clash) = (true, None);
                     pause_hotkeys(); // or the current combination would go to the bar, not to us
                     return paint(p);
                 }
@@ -616,7 +639,14 @@ unsafe fn key(p: &mut Prefs, vk: u32) {
             _ => {
                 let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
                 if let Some(name) = hotkey_name(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT), down(VK_LWIN) || down(VK_RWIN), vk) {
-                    set_hotkey(p, name);
+                    let taken = clash(&cfg(), p.sel.as_deref() == Some("launcher"), &name); // (no settings lock held below)
+                    match taken {
+                        Some(other) => {
+                            p.clash = Some(format!("{name} is already the {other} hotkey \u{B7} press another"));
+                            paint(p);
+                        }
+                        None => set_hotkey(p, name),
+                    }
                 }
             }
         }
@@ -712,7 +742,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             // menus inside click() need the state unborrowed, so take it out first
             if let Some(hit) = hit {
                 if let Some(mut p) = PREFS.with(|s| s.borrow_mut().take()) {
+                    LENT.set(true);
                     click(&mut p, hit);
+                    LENT.set(false);
                     PREFS.with(|s| *s.borrow_mut() = Some(p));
                 }
             }
@@ -747,6 +779,7 @@ pub(crate) unsafe fn refresh() {
 
 /// Open the settings window, centred on the screen, or bring it to the front.
 pub(crate) unsafe fn open() {
+    if LENT.get() { return } // already open, with a menu up
     if PREFS.with(|s| s.borrow().is_none()) {
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let icon = app_icon().unwrap_or_default();
@@ -755,7 +788,7 @@ pub(crate) unsafe fn open() {
         let Ok(win) = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, w!("rbar-settings"), w!("rbar settings"), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, W, HT, None, None, Some(inst), None) else { return };
         PREFS.with(|s| *s.borrow_mut() = Some(Prefs {
             win, x: 0, y: 0, tab: 0, hover: None, hits: Vec::new(), chips: Vec::new(), cards: [RECT::default(); 3],
-            sel: None, press: None, drag: None, recording: false,
+            sel: None, press: None, drag: None, recording: false, clash: None,
         }));
     }
     prefs(|p| {
@@ -834,6 +867,19 @@ mod tests {
             let (mods, vk) = settings::hotkey(name).unwrap();
             assert_eq!(hotkey_name(mods & 2 != 0, mods & 1 != 0, mods & 4 != 0, mods & 8 != 0, vk).as_deref(), Some(name));
         }
+    }
+
+    #[test]
+    fn a_combination_goes_to_one_hotkey() {
+        let s = settings::Settings::default(); // search Alt+Space, wallpaper Alt+E
+        assert_eq!(clash(&s, true, "Alt+E"), Some("wallpaper picker"));
+        assert_eq!(clash(&s, true, "alt + e"), Some("wallpaper picker")); // same keys, other spelling
+        assert_eq!(clash(&s, false, "Alt+Space"), Some("search"));
+        assert_eq!(clash(&s, true, "Alt+Space"), None); // its own combination again
+        assert_eq!(clash(&s, true, "Ctrl+E"), None);
+        let mut off = s.clone();
+        off.plugins.wallpaper.hotkey.clear();
+        assert_eq!(clash(&off, true, ""), None); // both off is no clash
     }
 
     #[test]

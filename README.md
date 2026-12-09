@@ -42,8 +42,10 @@ Open the settings window from the bar's right-click menu, rbar's tray icon, or w
 ![Dragging a plugin](docs/settings-drag.png)
 
 Every change is saved at once to `%APPDATA%\rbar\settings.json`, which you can also edit by hand;
-the bar picks up the change within two seconds. Missing keys take their defaults, so the file only
-needs what you want to change:
+the bar picks up the change within two seconds. If the file has an error, the bar keeps its last
+good settings and the settings window says so; a change made there in the meantime first keeps
+your version as `settings.json.broken`. Missing keys take their defaults, so the file only needs
+what you want to change:
 
 ```json
 {
