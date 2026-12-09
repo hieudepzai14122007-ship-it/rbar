@@ -1,0 +1,73 @@
+# Build rbar on Windows, run the tests and make the installer, on every push.
+# A push to main also publishes a GitHub Release, once per version: bump `version` in
+# Cargo.toml to ship a new one.
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # to publish the release
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Read the version
+        id: version
+        shell: bash
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)" >> "$GITHUB_OUTPUT"
+
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          choco upgrade innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.version.outputs.version }}" installer\rbar.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target\release\rbar.exe dist\rbar.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rbar-${{ steps.version.outputs.version }}
+          path: dist/*.exe
+
+      - name: Publish the release
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "v$VERSION is already released. Bump the version in Cargo.toml to publish a new one."
+            exit 0
+          fi
+          gh release create "v$VERSION" "dist/rbar-setup-$VERSION.exe" dist/rbar.exe \
+            --target "$GITHUB_SHA" --title "rbar $VERSION" --notes "$(cat <<EOF
+          **Install:** download \`rbar-setup-$VERSION.exe\` below and run it. No admin rights needed.
+          To update, run a newer setup over it; to remove, use Settings → Apps → Installed apps.
+
+          Windows may say *Windows protected your PC*, because the installer isn't code-signed.
+          Click **More info**, then **Run anyway**.
+
+          \`rbar.exe\` is the bare program, if you'd rather not install anything.
+          EOF
+          )"

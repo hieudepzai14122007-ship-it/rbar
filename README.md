@@ -19,6 +19,18 @@ what order, by dragging them around in the settings window.
 
 ![Settings: layout tab](docs/settings-layout.png)
 
+## Install
+
+Download **`rbar-setup-<version>.exe`** from the
+[latest release](https://github.com/hieudepzai14122007-ship-it/rbar/releases/latest) and run it.
+It needs Windows 11, but not admin rights: it installs for your account only, adds rbar to the
+Start menu, and can start it when you sign in. Run a newer setup to update. To remove rbar, use
+*Settings → Apps → Installed apps*.
+
+The installer isn't code-signed, so Windows may say *Windows protected your PC*. Click
+**More info**, then **Run anyway**. The release also has the bare `rbar.exe`, if you'd rather not
+install anything.
+
 ## Plugins
 
 | Plugin | On the bar | Click |
@@ -106,6 +118,14 @@ cargo test
 The exe is `target\release\rbar.exe`. Run it once and it docks at the top of the primary screen;
 running it again while it's up does nothing (or opens settings with `--settings`). To start it
 with Windows, turn on *Start with Windows* in the General tab.
+
+The installer is an [Inno Setup](https://jrsoftware.org/isinfo.php) script. With Inno Setup 6.3
+or later, `iscc /DAppVersion=0.1.0 installer\rbar.iss` turns the release build into
+`dist\rbar-setup-0.1.0.exe`.
+
+GitHub Actions ([build.yml](.github/workflows/build.yml)) builds rbar, runs the tests and makes
+the installer on every push. Each run keeps the files as a download for a while. On `main` it
+also publishes a release, once per version: bump `version` in `Cargo.toml` to ship a new one.
 
 ## Notes
 
