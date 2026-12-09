@@ -9,7 +9,7 @@ use windows::{
     Win32::{Graphics::Imaging::*, System::WinRT::CreateStreamOverRandomAccessStream},
 };
 
-pub(crate) const THUMB: i32 = 36; // YASB thumbnail_size
+pub(crate) const THUMB: i32 = 36; // YASB thumbnail_size, logical
 pub(crate) const WM_MEDIA: u32 = WM_APP + 7; // posted to every window that asked, when NOW changes
 
 #[derive(Clone)]
@@ -18,7 +18,7 @@ pub(crate) struct Now {
     pub artist: String,
     pub playing: bool,
     pub can: [bool; 3], // previous, play/pause, next
-    pub thumb: Option<Vec<u32>>, // THUMB x THUMB, premultiplied BGRA
+    pub thumb: Option<Vec<u32>>, // px(THUMB) square (physical pixels), premultiplied BGRA
 }
 
 pub(crate) enum Cmd { Refresh, Switch(i32), Prev, Toggle, Next }
@@ -51,7 +51,9 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
         let sessions: Vec<_> = mgr.GetSessions().map(|v| (0..v.Size().unwrap_or(0)).filter_map(|i| v.GetAt(i).ok()).collect()).unwrap_or_default();
         let id = |s: &GlobalSystemMediaTransportControlsSession| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
         let current = mgr.GetCurrentSession().ok().map(|s| id(&s));
-        let mut i = picked.as_ref().or(current.as_ref()).and_then(|want| sessions.iter().position(|s| &id(s) == want)).unwrap_or(0);
+        // the app scrolled to, or Windows' choice once that one has no session any more
+        let find = |want: &String| sessions.iter().position(|s| &id(s) == want);
+        let mut i = picked.as_ref().and_then(find).or_else(|| current.as_ref().and_then(find)).unwrap_or(0);
         if let Cmd::Switch(d) = cmd {
             if !sessions.is_empty() {
                 i = (i as i32 + d).rem_euclid(sessions.len() as i32) as usize;
@@ -101,5 +103,5 @@ unsafe fn thumbnail(r: &IRandomAccessStreamReference) -> Option<Vec<u32>> {
     let istream: IStream = CreateStreamOverRandomAccessStream(&stream).ok()?;
     let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
     let dec = f.CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-    wall::cover(&f, &dec, THUMB, THUMB, 2)
+    wall::cover(&f, &dec, px(THUMB), px(THUMB), 2)
 }

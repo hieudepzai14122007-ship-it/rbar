@@ -1,6 +1,7 @@
 //! Spotlight-style app search: a floating bar near the top of the screen. Type to filter Start Menu
-//! shortcuts; Up / Down pick, Enter or click launches, Esc or clicking elsewhere closes. Apps
-//! launched from here rank first the next time they match (kept in %LOCALAPPDATA%\rbar-recent.json).
+//! shortcuts and Store apps (from the cache apps.rs keeps); Up / Down pick, Enter or click launches,
+//! Esc or clicking elsewhere closes. Apps launched from here rank first the next time they match
+//! (kept in %LOCALAPPDATA%\rbar-recent.json).
 
 use super::*;
 use std::{
@@ -18,9 +19,9 @@ const RADIUS: f32 = 14.0;
 
 struct Search {
     win: HWND,
-    x: i32,
+    x: i32, // on screen, physical; everything else here is logical
     y: i32,
-    apps: Vec<(String, PathBuf)>, // (name, shortcut)
+    apps: Vec<(String, Target)>,
     query: String,
     hits: Vec<usize>, // indexes into apps, best first
     sel: usize,
@@ -30,6 +31,10 @@ struct Search {
     got: mpsc::Receiver<(PathBuf, isize)>,
     recent: HashMap<String, i64>, // lowercase app name -> when it was last launched from here
 }
+
+/// What a result launches: a Start Menu shortcut, or a packaged (Store) app by its AppUserModelID.
+#[derive(Clone, PartialEq, Debug)]
+enum Target { Link(PathBuf), Store(String) }
 
 const WM_ICON: u32 = WM_APP + 20; // the loader thread has an icon ready
 
@@ -42,8 +47,7 @@ fn search<T>(f: impl FnOnce(&mut Search) -> T) -> Option<T> {
 // ---------------------------------------------------------------- index + ranking
 
 /// Every .lnk / .url under both Start Menus, one per name.
-// ponytail: rescanned on every open (a few hundred files, ~ms). Store apps live in shell:AppsFolder,
-// not here; enumerate that (IShellItem) if they are missed.
+// ponytail: rescanned on every open (a few hundred files, ~ms).
 fn scan() -> Vec<(String, PathBuf)> {
     let mut dirs: Vec<PathBuf> = ["ProgramData", "APPDATA"].iter()
         .filter_map(|v| std::env::var(v).ok())
@@ -63,6 +67,17 @@ fn scan() -> Vec<(String, PathBuf)> {
     }
     out
 }
+
+/// Shortcuts plus the cached Store apps, one entry per (case-insensitive) name: a shortcut wins over
+/// a Store app of the same name (it launches the same thing, and its icon is already loading).
+fn merge(links: Vec<(String, PathBuf)>, store: Vec<apps::App>) -> Vec<(String, Target)> {
+    let mut seen: HashSet<String> = links.iter().map(|(n, _)| n.to_lowercase()).collect();
+    let mut out: Vec<(String, Target)> = links.into_iter().map(|(n, p)| (n, Target::Link(p))).collect();
+    out.extend(store.into_iter().filter(|a| seen.insert(a.name.to_lowercase())).map(|a| (a.name, Target::Store(a.aumid))));
+    out
+}
+
+fn all_apps() -> Vec<(String, Target)> { merge(scan(), apps::load()) }
 
 /// How well `name` matches `q`, higher is better: prefix 4, a word's start 3, initials 2
 /// ("vsc" for Visual Studio Code), anywhere 1.
@@ -130,9 +145,11 @@ fn icon_loader(win: HWND) -> (mpsc::Sender<PathBuf>, mpsc::Receiver<(PathBuf, is
     (ask, got)
 }
 
-/// The icon for a row if it is loaded; otherwise ask the loader for it once.
+/// The icon for a row if it is loaded; otherwise ask the loader for it once. Store apps' icons
+/// come ready-made from the cache.
 // ponytail: icons are never freed (one per app ever shown); clear the cache on close if that grows.
-fn icon_for(s: &mut Search, p: &Path) -> Option<HICON> {
+fn icon_for(s: &mut Search, t: &Target) -> Option<HICON> {
+    let p = match t { Target::Link(p) => p, Target::Store(id) => return apps::icon(id) };
     match s.icons.get(p) {
         Some(icon) => *icon,
         None => {
@@ -144,7 +161,8 @@ fn icon_for(s: &mut Search, p: &Path) -> Option<HICON> {
 }
 
 /// The Start Menu folder a shortcut sits in, as its subtitle.
-fn folder(p: &Path) -> String {
+fn folder(t: &Target) -> String {
+    let Target::Link(p) = t else { return "App".into() };
     match p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy()) {
         Some(n) if n != "Programs" => n.into_owned(),
         _ => "Application".into(),
@@ -161,10 +179,9 @@ fn row_at(s: &Search, y: i32) -> Option<usize> {
 
 unsafe fn paint(s: &mut Search) {
     let h = height(s.hits.len());
-    let Some(mut k) = Canvas::new(W, h) else { return };
+    let Some(mut k) = Canvas::new(px(W), px(h)) else { return };
     let dc = k.dc;
-    k.pill(0, W, 0, h, RADIUS, POPUP_EDGE);
-    k.pill(1, W - 1, 1, h - 1, RADIUS - 1.0, POPUP_BG);
+    k.boxed(0, W, 0, h, RADIUS, POPUP_EDGE, POPUP_BG);
 
     // search row: magnifier, query (its tail kept in view) or placeholder, caret
     let (cy, x0, right) = (TOP / 2, 52, W - 20);
@@ -182,14 +199,15 @@ unsafe fn paint(s: &mut Search) {
 
     // results: icon, name over folder; the selected row gets a pill
     if !s.hits.is_empty() {
-        k.pill(0, W, TOP, TOP + 1, 0.5, POPUP_EDGE);
+        k.line(0, W, TOP, POPUP_EDGE);
         for (r, i) in s.hits.clone().into_iter().enumerate() {
             let y = TOP + 1 + PAD + r as i32 * ROW;
             if r == s.sel { k.pill(PAD, W - PAD, y, y + ROW, 8.0, POPUP_HOVER) }
-            let path = s.apps[i].1.clone();
-            if let Some(icon) = icon_for(s, &path) { let _ = DrawIconEx(dc, PAD + 10, y + 6, icon, 32, 32, 0, None, DI_NORMAL); }
+            let target = s.apps[i].1.clone();
+            // the shell's large icons and the Store apps cache both come at px(32): sharp at any scale
+            if let Some(icon) = icon_for(s, &target) { k.draw_icon(PAD + 10, y + 6, icon, 32) }
             cc::label_fit(dc, F_TEXT13, PAD + 54, W - PAD - 12, y + 15, &s.apps[i].0, FG);
-            cc::label_fit(dc, F_TEXT11, PAD + 54, W - PAD - 12, y + 31, &folder(&path), MUTED);
+            cc::label_fit(dc, F_TEXT11, PAD + 54, W - PAD - 12, y + 31, &folder(&target), MUTED);
         }
     }
     k.clip_round(RADIUS);
@@ -203,7 +221,10 @@ unsafe fn hide(s: &Search) { let _ = ShowWindow(s.win, SW_HIDE); }
 unsafe fn launch(s: &mut Search) {
     let Some(&i) = s.hits.get(s.sel) else { return };
     let _ = AllowSetForegroundWindow(ASFW_ANY); // we are in front; let the app take over
-    shell(&s.apps[i].1.to_string_lossy());
+    match &s.apps[i].1 {
+        Target::Link(p) => shell(&p.to_string_lossy()),
+        Target::Store(id) => shell(&format!("shell:AppsFolder\\{id}")),
+    }
     s.recent.insert(s.apps[i].0.to_lowercase(), now());
     let _ = std::fs::write(recent_file(), serde_json::to_string(&s.recent).unwrap_or_default());
     hide(s); // after launching: hiding first hands the foreground to whatever was behind us
@@ -227,7 +248,7 @@ unsafe fn clipboard() -> Option<String> {
 
 // ponytail: plain WM_CHAR typing, no IME composition window (CJK input methods won't work).
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+    let (x, y) = lg_xy(lp); // the mouse in the window, logical
     let edit = |f: &dyn Fn(&mut String)| { search(|s| { f(&mut s.query); refilter(s); paint(s) }); };
     match msg {
         // control characters (Enter, Esc, Backspace, Ctrl+Backspace's 0x7f, Ctrl+V's 0x16) are keys below
@@ -296,14 +317,29 @@ pub(crate) unsafe fn toggle() {
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..zeroed() };
         let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY), &mut mi);
         let m = mi.rcMonitor;
-        (s.x, s.y) = ((m.left + m.right - W) / 2, m.top + (m.bottom - m.top) * 22 / 100);
-        s.mouse = (p.x - s.x, p.y - s.y);
-        s.apps = scan();
+        (s.x, s.y) = ((m.left + m.right - px(W)) / 2, m.top + (m.bottom - m.top) * 22 / 100);
+        s.mouse = (lg(p.x - s.x), lg(p.y - s.y));
+        s.apps = all_apps();
+        apps::refresh(Duration::from_secs(600)); // a Store app installed since: back with WM_APPS
         s.query.clear();
         refilter(s);
         paint(s);
         let _ = ShowWindow(s.win, SW_SHOW);
         let _ = SetForegroundWindow(s.win); // typing, and closing when clicking elsewhere
+    });
+}
+
+/// The Store apps cache was rewritten: if the search is open, re-read it and keep the selection.
+pub(crate) fn apps_changed() {
+    search(|s| unsafe {
+        if !IsWindowVisible(s.win).as_bool() { return }
+        let apps = all_apps();
+        if apps == s.apps { return }
+        let picked = s.hits.get(s.sel).map(|&i| s.apps[i].0.clone());
+        s.apps = apps;
+        refilter(s);
+        if let Some(r) = picked.and_then(|n| s.hits.iter().position(|&i| s.apps[i].0 == n)) { s.sel = r }
+        paint(s);
     });
 }
 
@@ -319,6 +355,19 @@ mod tests {
         assert!(score("Discord", "SCO").is_some()); // case-insensitive
         assert_eq!(score("Discord", "xyz"), None);
         assert_eq!(score("Discord", " "), None);
+    }
+
+    #[test]
+    fn shortcuts_win_over_store_apps() {
+        let store = |name: &str, aumid: &str| apps::App { name: name.into(), aumid: aumid.into(), icon: String::new() };
+        let links = vec![("Spotify".to_string(), PathBuf::from(r"C:\sm\Spotify.lnk")), ("Code".to_string(), PathBuf::from(r"C:\sm\Code.lnk"))];
+        let got = merge(links, vec![store("spotify", "Spotify_x!Spotify"), store("Calculator", "Calc_y!App"), store("CALCULATOR", "Calc_z!App")]);
+        assert_eq!(got, vec![
+            ("Spotify".to_string(), Target::Link(PathBuf::from(r"C:\sm\Spotify.lnk"))),
+            ("Code".to_string(), Target::Link(PathBuf::from(r"C:\sm\Code.lnk"))),
+            ("Calculator".to_string(), Target::Store("Calc_y!App".into())),
+        ]);
+        assert_eq!(folder(&got[2].1), "App");
     }
 
     #[test]

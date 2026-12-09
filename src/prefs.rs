@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 /// Every plugin: id, name in the window, Segoe Fluent Icons glyph. In their default order.
 /// Script plugins ("script:<name>", from settings.json) come on top of these.
-pub(crate) const PLUGINS: [(&str, &str, char); 13] = [
+pub(crate) const PLUGINS: [(&str, &str, char); 14] = [
     ("launcher", "Launcher", '\u{E71E}'),
     ("workspaces", "Workspaces", '\u{E7C4}'),
     ("taskbar", "Taskbar", '\u{E8A9}'),
@@ -17,6 +17,7 @@ pub(crate) const PLUGINS: [(&str, &str, char); 13] = [
     ("tray", "Tray", '\u{E972}'),
     ("wallpaper", "Wallpaper", '\u{E7AA}'),
     ("quota", "Claude quota", '\u{EC4A}'),
+    ("network", "Network", '\u{E701}'),
     ("battery", "Battery", '\u{E83F}'),
     ("volume", "Volume", '\u{E995}'),
     ("clock", "Clock", '\u{E823}'),
@@ -48,7 +49,7 @@ const OK: u32 = 0x4ade80;
 const WM_PICKED: u32 = WM_APP + 30;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Opt { H24, Date, Folder, Script, Hotkey, AddRemove }
+enum Opt { H24, Date, NetName, Folder, Script, Hotkey, AddRemove }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit { Tab(u8), Close, EditFile, Chip(usize), Opt(Opt), Swatch(usize), Startup, OpenFolder, Reset }
@@ -60,7 +61,7 @@ struct Drag { id: String, w: i32, gx: i32, gy: i32, x: i32, y: i32, target: Opti
 
 struct Prefs {
     win: HWND,
-    x: i32,
+    x: i32, // on screen, physical; everything else here is logical
     y: i32,
     tab: u8,
     hover: Option<Hit>,
@@ -71,9 +72,12 @@ struct Prefs {
     press: Option<(usize, i32, i32)>, // chip pressed, and where; becomes a drag after a few pixels
     drag: Option<Drag>,
     recording: bool, // the hotkey box is waiting for keys
+    clash: Option<String>, // while recording: the combination just pressed belongs to the other hotkey
 }
 
 thread_local!(static PREFS: RefCell<Option<Prefs>> = const { RefCell::new(None) });
+// set while click() holds the state outside PREFS (a menu is open): the window exists, don't build another
+thread_local!(static LENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 fn prefs<T>(f: impl FnOnce(&mut Prefs) -> T) -> Option<T> {
     PREFS.with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.as_mut().map(f)))
@@ -144,6 +148,21 @@ fn hotkey_name(ctrl: bool, alt: bool, shift: bool, win: bool, vk: u32) -> Option
     Some(mods.into_iter().chain([key.as_str()]).collect::<Vec<_>>().join("+"))
 }
 
+/// The other hotkey's name when it already is `keys` (the launcher's box asks about the wallpaper one,
+/// and the other way round): Windows gives a combination to one hotkey only.
+fn clash(s: &settings::Settings, launcher: bool, keys: &str) -> Option<&'static str> {
+    let (other, name) = if launcher { (&s.plugins.wallpaper.hotkey, "wallpaper picker") } else { (&s.plugins.launcher.hotkey, "search") };
+    let k = settings::hotkey(keys);
+    (k.is_some() && k == settings::hotkey(other)).then_some(name)
+}
+
+/// Why hotkey `id` (1 wallpaper picker, 2 search) isn't working, when Windows refused it.
+fn hotkey_problem(s: &settings::Settings, id: i32) -> Option<String> {
+    if !hotkey_failed(id) { return None }
+    let keys = if id == 2 { &s.plugins.launcher.hotkey } else { &s.plugins.wallpaper.hotkey };
+    Some(clash(s, id == 2, keys).map_or("Taken by another app".into(), |other| format!("Already the {other} hotkey")))
+}
+
 // ---------------------------------------------------------------- start with Windows
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -199,12 +218,6 @@ pub(crate) unsafe fn pick_main(kind: &str) {
 
 unsafe fn measure(dc: HDC, f: usize, s: &str) -> i32 { text(dc, font(f), 0, s, 0, false) }
 
-/// Rounded box with a 1 px edge.
-unsafe fn boxed(k: &mut Canvas, x0: i32, x1: i32, y0: i32, y1: i32, r: f32, edge: u32, fill: u32) {
-    k.pill(x0, x1, y0, y1, r, edge);
-    k.pill(x0 + 1, x1 - 1, y0 + 1, y1 - 1, r - 1.0, fill);
-}
-
 unsafe fn chip_w(dc: HDC, id: &str) -> i32 {
     let (name, glyph) = info(id);
     11 + measure(dc, F_ICON14, &glyph.to_string()) + 7 + measure(dc, F_TEXT, &name) + 13
@@ -215,7 +228,7 @@ unsafe fn chip(k: &mut Canvas, id: &str, x: i32, y: i32, w: i32, look: u8, accen
     let dc = k.dc;
     let (name, glyph) = info(id);
     match look {
-        2 => boxed(k, x, x + w, y, y + CHIP_H, 16.0, accent, mix(accent, CARD, 0.16)),
+        2 => k.boxed(x, x + w, y, y + CHIP_H, 16.0, accent, mix(accent, CARD, 0.16)),
         3 => k.pill(x, x + w, y, y + CHIP_H, 16.0, 0x1f1f1f),
         1 => k.pill(x, x + w, y, y + CHIP_H, 16.0, CHIP_HOVER),
         _ => k.pill(x, x + w, y, y + CHIP_H, 16.0, CHIP),
@@ -231,7 +244,7 @@ unsafe fn toggle(k: &mut Canvas, x: i32, cy: i32, on: bool) {
         k.pill(x, x + 40, cy - 10, cy + 10, 10.0, ON);
         k.pill(x + 24, x + 36, cy - 6, cy + 6, 6.0, 0xffffff);
     } else {
-        boxed(k, x, x + 40, cy - 10, cy + 10, 10.0, MUTED, CARD);
+        k.boxed(x, x + 40, cy - 10, cy + 10, 10.0, MUTED, CARD);
         k.pill(x + 5, x + 15, cy - 5, cy + 5, 5.0, 0xc8c8c8);
     }
 }
@@ -248,20 +261,20 @@ unsafe fn button(k: &mut Canvas, right: i32, cy: i32, glyph: Option<char>, s: &s
 }
 
 unsafe fn paint(p: &mut Prefs) {
-    let Some(mut k) = Canvas::new(W, HT) else { return };
+    let Some(mut k) = Canvas::new(px(W), px(HT)) else { return };
     let dc = k.dc;
     let s = cfg().clone();
     let accent = s.accent();
     let mut hits = Vec::new();
     let hov = |h: Hit| p.hover == Some(h);
-    boxed(&mut k, 0, W, 0, HT, 12.0, EDGE, BG);
+    k.boxed(0, W, 0, HT, 12.0, EDGE, BG);
 
     // header: title, tabs, close
     label(dc, F_SEARCH, 20, 28, "rbar settings", FG, false);
     let mut x = 20 + measure(dc, F_SEARCH, "rbar settings") + 16;
     let tabs = ["Layout", "General"];
     let tw: Vec<i32> = tabs.iter().map(|t| measure(dc, F_TEXT, t) + 28).collect();
-    boxed(&mut k, x, x + 6 + tw[0] + tw[1] + 2, 12, 44, 10.0, LINE, 0x141414);
+    k.boxed(x, x + 6 + tw[0] + tw[1] + 2, 12, 44, 10.0, LINE, 0x141414);
     x += 3;
     for (i, t) in tabs.iter().enumerate() {
         let h = Hit::Tab(i as u8);
@@ -274,20 +287,24 @@ unsafe fn paint(p: &mut Prefs) {
     if hov(Hit::Close) { k.pill(W - 44, W - 12, 12, 44, 8.0, LINE) }
     label(dc, F_SMALL, W - 28, 28, "\u{E8BB}", ICON, true);
     hits.push((RECT { left: W - 44, top: 12, right: W - 12, bottom: 44 }, Hit::Close));
-    k.pill(1, W - 1, 56, 57, 0.5, LINE);
+    k.line(1, W - 1, 56, LINE);
 
     // footer: status on the left, "Edit settings.json" on the right
-    k.pill(1, W - 1, FOOT, FOOT + 1, 0.5, LINE);
+    k.line(1, W - 1, FOOT, LINE);
     let cy = FOOT + 27;
-    let (g, gc, msg) = if p.drag.is_some() {
-        ('\u{E7C2}', accent, "Release to drop \u{B7} Esc to cancel")
+    let (g, gc, msg, mc) = if p.drag.is_some() {
+        ('\u{E7C2}', accent, "Release to drop \u{B7} Esc to cancel", MUTED)
+    } else if let Some(c) = p.clash.as_deref().filter(|_| p.recording) {
+        ('\u{E7BA}', RED, c, RED)
     } else if p.recording {
-        ('\u{E765}', accent, "Press the new key combination \u{B7} Esc to cancel \u{B7} Backspace turns it off")
+        ('\u{E765}', accent, "Press the new key combination \u{B7} Esc to cancel \u{B7} Backspace turns it off", MUTED)
+    } else if settings::broken() {
+        ('\u{E7BA}', RED, "settings.json has an error, so the bar keeps its last good settings", RED)
     } else {
-        ('\u{E73E}', OK, "Changes save automatically")
+        ('\u{E73E}', OK, "Changes save automatically", MUTED)
     };
     label(dc, F_SMALL, 20, cy, &g.to_string(), gc, false);
-    cc::label_fit(dc, F_TEXT, 40, W - 200, cy, msg, MUTED);
+    cc::label_fit(dc, F_TEXT, 40, W - 200, cy, msg, mc);
     let rc = button(&mut k, W - 12, cy, Some('\u{E70F}'), "Edit settings.json", if hov(Hit::EditFile) { CHIP_HOVER } else { CHIP }, FG);
     hits.push((rc, Hit::EditFile));
 
@@ -330,16 +347,16 @@ unsafe fn layout_tab(p: &mut Prefs, k: &mut Canvas, s: &settings::Settings, hits
         let card_bottom = bottom.max(top + 10 + CHIP_H) + 10;
         let hot = target.is_some_and(|t| t.0 == z);
         match (z, hot) {
-            (_, true) => boxed(k, CARD_X.0, CARD_X.1, top, card_bottom, 12.0, accent, mix(accent, BG, 0.08)),
-            (2, false) => boxed(k, CARD_X.0, CARD_X.1, top, card_bottom, 12.0, 0x333333, BG),
-            _ => boxed(k, CARD_X.0, CARD_X.1, top, card_bottom, 12.0, CARD_EDGE, CARD),
+            (_, true) => k.boxed(CARD_X.0, CARD_X.1, top, card_bottom, 12.0, accent, mix(accent, BG, 0.08)),
+            (2, false) => k.boxed(CARD_X.0, CARD_X.1, top, card_bottom, 12.0, 0x333333, BG),
+            _ => k.boxed(CARD_X.0, CARD_X.1, top, card_bottom, 12.0, CARD_EDGE, CARD),
         }
         p.cards[z] = RECT { left: CARD_X.0, top, right: CARD_X.1, bottom: card_bottom };
 
         let mut idx = 0;
         for (item, ((x, y), w)) in items.iter().zip(pos.into_iter().zip(widths)) {
             let Some(id) = item else {
-                boxed(k, x, x + w, y, y + CHIP_H, 16.0, accent, mix(accent, BG, 0.15));
+                k.boxed(x, x + w, y, y + CHIP_H, 16.0, accent, mix(accent, BG, 0.15));
                 continue;
             };
             let n = p.chips.len();
@@ -379,12 +396,13 @@ unsafe fn path_field(k: &mut Canvas, y: i32, title: &str, path: &str, hot: bool)
     RECT { left: x0, top: y + 12, right: x1, bottom: y + 46 }
 }
 
-/// The hotkey box: key caps, or "Press keys..." while recording.
-unsafe fn hotkey_field(k: &mut Canvas, y: i32, title: &str, keys: &str, recording: bool, hot: bool, accent: u32) -> RECT {
+/// The hotkey box: key caps, or "Press keys..." while recording. `problem`: why it doesn't work.
+unsafe fn hotkey_field(k: &mut Canvas, y: i32, title: &str, keys: &str, recording: bool, hot: bool, problem: Option<&str>) -> RECT {
     let dc = k.dc;
+    let accent = cfg().accent();
     let (x0, x1) = (PANEL.0 + 16, PANEL.1 - 16);
     label(dc, F_TEXT11, x0, y, title, MUTED, false);
-    if recording { boxed(k, x0, x1, y + 12, y + 46, 8.0, accent, CHIP) } else { k.pill(x0, x1, y + 12, y + 46, 8.0, if hot { CHIP_HOVER } else { CHIP }) }
+    if recording { k.boxed(x0, x1, y + 12, y + 46, 8.0, accent, CHIP) } else { k.pill(x0, x1, y + 12, y + 46, 8.0, if hot { CHIP_HOVER } else { CHIP }) }
     let cy = y + 29;
     if recording {
         label(dc, F_TEXT, x0 + 12, cy, "Press keys\u{2026}", accent, false);
@@ -398,12 +416,12 @@ unsafe fn hotkey_field(k: &mut Canvas, y: i32, title: &str, keys: &str, recordin
                 x += 12;
             }
             let w = measure(dc, F_TEXT11, key) + 16;
-            boxed(k, x, x + w, cy - 11, cy + 11, 5.0, EDGE, 0x1a1a1a);
+            k.boxed(x, x + w, cy - 11, cy + 11, 5.0, EDGE, 0x1a1a1a);
             label(dc, F_TEXT11, x + w / 2, cy, key, FG, true);
             x += w + 4;
         }
-        let hint = "Click to change";
-        label(dc, F_TEXT11, x1 - 12 - measure(dc, F_TEXT11, hint), cy, hint, MUTED, false);
+        let (hint, color) = problem.map_or(("Click to change", MUTED), |p| (p, RED));
+        label(dc, F_TEXT11, x1 - 12 - measure(dc, F_TEXT11, hint), cy, hint, color, false);
     }
     RECT { left: x0, top: y + 12, right: x1, bottom: y + 46 }
 }
@@ -412,7 +430,7 @@ unsafe fn options_panel(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits:
     let dc = k.dc;
     let accent = s.accent();
     let (x0, x1, y0, y1) = PANEL;
-    boxed(k, x0, x1, y0, y1, 12.0, CARD_EDGE, CARD);
+    k.boxed(x0, x1, y0, y1, 12.0, CARD_EDGE, CARD);
     let Some(id) = p.sel.as_deref() else {
         label(dc, F_TEXT, (x0 + x1) / 2, (y0 + y1) / 2, "Click a plugin to see its options", MUTED, true);
         return;
@@ -428,7 +446,7 @@ unsafe fn options_panel(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits:
         None => "Not on the bar".into(),
     };
     label(dc, F_TEXT11, x0 + 60, y0 + 42, &sub, MUTED, false);
-    k.pill(x0 + 16, x1 - 16, y0 + 66, y0 + 67, 0.5, CHIP);
+    k.line(x0 + 16, x1 - 16, y0 + 66, CHIP);
 
     let y = y0 + 84;
     let mut row_toggle = |k: &mut Canvas, y: i32, title: &str, on: bool, opt: Opt| {
@@ -442,14 +460,18 @@ unsafe fn options_panel(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits:
             row_toggle(k, y + 36, "Show date", s.plugins.clock.date, Opt::Date);
             label(dc, F_TEXT11, x0 + 16, y + 70, "Middle click on the clock flips the date.", MUTED, false);
         }
+        "network" => {
+            row_toggle(k, y, "Show network name", s.plugins.network.name, Opt::NetName);
+            label(dc, F_TEXT11, x0 + 16, y + 34, "Middle click on the icon flips the name.", MUTED, false);
+        }
         "wallpaper" => {
             let rc = path_field(k, y, "Wallpaper folder", &s.plugins.wallpaper.dir, hov(Hit::Opt(Opt::Folder)));
             hits.push((rc, Hit::Opt(Opt::Folder)));
-            let rc = hotkey_field(k, y + 84, "Picker hotkey", &s.plugins.wallpaper.hotkey, p.recording, hov(Hit::Opt(Opt::Hotkey)), accent);
+            let rc = hotkey_field(k, y + 84, "Picker hotkey", &s.plugins.wallpaper.hotkey, p.recording, hov(Hit::Opt(Opt::Hotkey)), hotkey_problem(s, 1).as_deref());
             hits.push((rc, Hit::Opt(Opt::Hotkey)));
         }
         "launcher" => {
-            let rc = hotkey_field(k, y, "Search hotkey", &s.plugins.launcher.hotkey, p.recording, hov(Hit::Opt(Opt::Hotkey)), accent);
+            let rc = hotkey_field(k, y, "Search hotkey", &s.plugins.launcher.hotkey, p.recording, hov(Hit::Opt(Opt::Hotkey)), hotkey_problem(s, 2).as_deref());
             hits.push((rc, Hit::Opt(Opt::Hotkey)));
         }
         "quota" => {
@@ -505,7 +527,7 @@ unsafe fn general_tab(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits: &
     };
 
     label(dc, F_TEXT, x0, 76, "Appearance", ICON, false);
-    boxed(k, x0, x1, 90, 148, 12.0, CARD_EDGE, CARD);
+    k.boxed(x0, x1, 90, 148, 12.0, CARD_EDGE, CARD);
     row(119, "Accent colour", "Active workspace, search caret, toggles and selection");
     for (i, &c) in SWATCHES.iter().enumerate() {
         let cx = x1 - 26 - (SWATCHES.len() - 1 - i) as i32 * 30;
@@ -516,16 +538,16 @@ unsafe fn general_tab(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits: &
     }
 
     label(dc, F_TEXT, x0, 172, "System", ICON, false);
-    boxed(k, x0, x1, 186, 360, 12.0, CARD_EDGE, CARD);
+    k.boxed(x0, x1, 186, 360, 12.0, CARD_EDGE, CARD);
     row(215, "Start with Windows", "Launch rbar when you sign in");
     toggle(k, x1 - 56, 215, startup());
     hits.push((RECT { left: x1 - 64, top: 199, right: x1 - 8, bottom: 231 }, Hit::Startup));
-    k.pill(x0 + 1, x1 - 1, 244, 245, 0.5, CARD_EDGE);
+    k.line(x0 + 1, x1 - 1, 244, CARD_EDGE);
     let file = settings::file().display().to_string();
     row(273, "Settings file", &file);
     let rc = button(k, x1 - 16, 273, Some('\u{E838}'), "Open folder", if hov(Hit::OpenFolder) { CHIP_HOVER } else { CHIP }, FG);
     hits.push((rc, Hit::OpenFolder));
-    k.pill(x0 + 1, x1 - 1, 302, 303, 0.5, CARD_EDGE);
+    k.line(x0 + 1, x1 - 1, 302, CARD_EDGE);
     row(331, "Reset everything", "Layout, plugin options and accent go back to the defaults");
     let rc = button(k, x1 - 16, 331, None, "Reset\u{2026}", if hov(Hit::Reset) { 0x3a2424 } else { RED_BG }, RED);
     hits.push((rc, Hit::Reset));
@@ -547,6 +569,11 @@ unsafe fn set_hotkey(p: &mut Prefs, keys: String) {
 }
 
 unsafe fn click(p: &mut Prefs, h: Hit) {
+    // clicking anything but the hotkey box ends a recording (and gives the bar its hotkeys back)
+    if p.recording && h != Hit::Opt(Opt::Hotkey) {
+        p.recording = false;
+        settings_changed();
+    }
     match h {
         Hit::Tab(t) => p.tab = t,
         Hit::Close => return hide(p),
@@ -570,9 +597,10 @@ unsafe fn click(p: &mut Prefs, h: Hit) {
             match o {
                 Opt::H24 => settings::update(|s| s.plugins.clock.h24 = !s.plugins.clock.h24),
                 Opt::Date => settings::update(|s| s.plugins.clock.date = !s.plugins.clock.date),
+                Opt::NetName => settings::update(|s| s.plugins.network.name = !s.plugins.network.name),
                 Opt::Folder | Opt::Script => return ask_path(p.win, o),
                 Opt::Hotkey => {
-                    p.recording = true;
+                    (p.recording, p.clash) = (true, None);
                     pause_hotkeys(); // or the current combination would go to the bar, not to us
                     return paint(p);
                 }
@@ -611,7 +639,14 @@ unsafe fn key(p: &mut Prefs, vk: u32) {
             _ => {
                 let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
                 if let Some(name) = hotkey_name(down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT), down(VK_LWIN) || down(VK_RWIN), vk) {
-                    set_hotkey(p, name);
+                    let taken = clash(&cfg(), p.sel.as_deref() == Some("launcher"), &name); // (no settings lock held below)
+                    match taken {
+                        Some(other) => {
+                            p.clash = Some(format!("{name} is already the {other} hotkey \u{B7} press another"));
+                            paint(p);
+                        }
+                        None => set_hotkey(p, name),
+                    }
                 }
             }
         }
@@ -636,18 +671,19 @@ fn drop_target(p: &Prefs, x: i32, y: i32) -> Option<(usize, usize)> {
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+    let (sx, sy) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32); // physical
+    let (x, y) = (lg(sx), lg(sy)); // the mouse in the window, logical
     let at = |p: &Prefs, x: i32, y: i32| p.hits.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, h)| *h);
     match msg {
         // the header drags the window
         WM_NCHITTEST => {
-            let r = prefs(|p| (p.x, p.y, p.hits.iter().any(|(r, _)| x - p.x >= r.left && x - p.x < r.right && y - p.y >= r.top && y - p.y < r.bottom)));
-            if let Some((px, py, on_hit)) = r {
-                if y - py < 56 && x - px >= 0 && !on_hit { return LRESULT(HTCAPTION as isize) }
+            let r = prefs(|p| { let (x, y) = (lg(sx - p.x), lg(sy - p.y)); (x, y, at(p, x, y).is_some()) }); // screen coords
+            if let Some((x, y, on_hit)) = r {
+                if y < 56 && x >= 0 && !on_hit { return LRESULT(HTCAPTION as isize) }
             }
             return LRESULT(HTCLIENT as isize);
         }
-        WM_MOVE => { prefs(|p| (p.x, p.y) = (x, y)); }
+        WM_MOVE => { prefs(|p| (p.x, p.y) = (sx, sy)); }
         WM_MOUSEMOVE => {
             prefs(|p| {
                 if p.drag.is_some() {
@@ -672,6 +708,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let _ = TrackMouseEvent(&mut t);
         }
         WM_MOUSELEAVE => { prefs(|p| if p.drag.is_none() && p.hover.is_some() { p.hover = None; paint(p) }); }
+        // capture taken away mid-drag (Alt+Tab, a popup): cancel it, or the next click anywhere would drop the chip
+        WM_CAPTURECHANGED => {
+            prefs(|p| {
+                p.press = None;
+                if p.drag.take().is_some() { paint(p) }
+            });
+        }
         WM_LBUTTONDOWN => {
             prefs(|p| if let Some(Hit::Chip(n)) = at(p, x, y) {
                 p.press = Some((n, x, y));
@@ -679,7 +722,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             });
         }
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
             let hit = prefs(|p| {
                 if let Some(d) = p.drag.take() {
                     if let Some((z, i)) = d.target {
@@ -697,10 +739,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     at(p, x, y)
                 }
             }).flatten();
+            let _ = ReleaseCapture(); // after the drop: losing capture cancels a drag (below)
             // menus inside click() need the state unborrowed, so take it out first
             if let Some(hit) = hit {
                 if let Some(mut p) = PREFS.with(|s| s.borrow_mut().take()) {
+                    LENT.set(true);
                     click(&mut p, hit);
+                    LENT.set(false);
                     PREFS.with(|s| *s.borrow_mut() = Some(p));
                 }
             }
@@ -735,21 +780,22 @@ pub(crate) unsafe fn refresh() {
 
 /// Open the settings window, centred on the screen, or bring it to the front.
 pub(crate) unsafe fn open() {
+    if LENT.get() { return } // already open, with a menu up
     if PREFS.with(|s| s.borrow().is_none()) {
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let icon = app_icon().unwrap_or_default();
         let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("rbar-settings"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), hIcon: icon, ..zeroed() };
         RegisterClassW(&class);
-        let Ok(win) = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, w!("rbar-settings"), w!("rbar settings"), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, W, HT, None, None, Some(inst), None) else { return };
+        let Ok(win) = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, w!("rbar-settings"), w!("rbar settings"), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, px(W), px(HT), None, None, Some(inst), None) else { return };
         PREFS.with(|s| *s.borrow_mut() = Some(Prefs {
             win, x: 0, y: 0, tab: 0, hover: None, hits: Vec::new(), chips: Vec::new(), cards: [RECT::default(); 3],
-            sel: None, press: None, drag: None, recording: false,
+            sel: None, press: None, drag: None, recording: false, clash: None,
         }));
     }
     prefs(|p| {
         if !IsWindowVisible(p.win).as_bool() {
-            (p.x, p.y) = ((GetSystemMetrics(SM_CXSCREEN) - W) / 2, (GetSystemMetrics(SM_CYSCREEN) - HT) / 2);
-            let _ = SetWindowPos(p.win, None, p.x, p.y, W, HT, SWP_NOACTIVATE | SWP_NOZORDER);
+            (p.x, p.y) = ((GetSystemMetrics(SM_CXSCREEN) - px(W)) / 2, (GetSystemMetrics(SM_CYSCREEN) - px(HT)) / 2);
+            let _ = SetWindowPos(p.win, None, p.x, p.y, px(W), px(HT), SWP_NOACTIVATE | SWP_NOZORDER);
         }
         p.hover = None;
         paint(p);
@@ -822,6 +868,19 @@ mod tests {
             let (mods, vk) = settings::hotkey(name).unwrap();
             assert_eq!(hotkey_name(mods & 2 != 0, mods & 1 != 0, mods & 4 != 0, mods & 8 != 0, vk).as_deref(), Some(name));
         }
+    }
+
+    #[test]
+    fn a_combination_goes_to_one_hotkey() {
+        let s = settings::Settings::default(); // search Alt+Space, wallpaper Alt+E
+        assert_eq!(clash(&s, true, "Alt+E"), Some("wallpaper picker"));
+        assert_eq!(clash(&s, true, "alt + e"), Some("wallpaper picker")); // same keys, other spelling
+        assert_eq!(clash(&s, false, "Alt+Space"), Some("search"));
+        assert_eq!(clash(&s, true, "Alt+Space"), None); // its own combination again
+        assert_eq!(clash(&s, true, "Ctrl+E"), None);
+        let mut off = s.clone();
+        off.plugins.wallpaper.hotkey.clear();
+        assert_eq!(clash(&off, true, ""), None); // both off is no clash
     }
 
     #[test]

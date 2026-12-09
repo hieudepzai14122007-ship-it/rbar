@@ -21,6 +21,7 @@ what order, by dragging them around in the settings window.
 | Tray | Arrow that opens the tray icons | The apps' own tray menus |
 | Wallpaper | Picture icon | Wallpaper gallery (also <kbd>Alt</kbd>+<kbd>E</kbd>); right click picks a random one |
 | Claude quota | 5-hour and 7-day usage pies | Shows reset times; right click refreshes |
+| Network | Wi-Fi with its signal bars, Ethernet, or offline; a warning icon when there's no internet. Optionally the network name | Windows' network list; middle click flips the name |
 | Battery | Level and charging state | Shows time remaining |
 | Volume | Speaker icon | Volume panel with per-app sliders; right click mutes, wheel changes volume |
 | Clock | Time, optionally the date | Opens the notification center; middle click flips the date |
@@ -35,26 +36,29 @@ Open the settings window from the bar's right-click menu, rbar's tray icon, or w
 - **Layout**: three zones, *Left island*, *Right island* and *Available* (not on the bar). Drag a
   chip to reorder it, move it to the other island, or drop it on Available to hide it. Esc cancels
   a drag. Click a chip to see that plugin's options.
-- **Options**: clock format and date, the wallpaper folder and gallery hotkey, the search hotkey,
-  the quota script. Hotkeys are recorded: click the box and press the new combination.
+- **Options**: clock format and date, the network name, the wallpaper folder and gallery hotkey,
+  the search hotkey, the quota script. Hotkeys are recorded: click the box and press the new combination.
 - **General**: accent colour, start with Windows, the settings file, reset everything.
 
 ![Dragging a plugin](docs/settings-drag.png)
 
 Every change is saved at once to `%APPDATA%\rbar\settings.json`, which you can also edit by hand;
-the bar picks up the change within two seconds. Missing keys take their defaults, so the file only
-needs what you want to change:
+the bar picks up the change within two seconds. If the file has an error, the bar keeps its last
+good settings and the settings window says so; a change made there in the meantime first keeps
+your version as `settings.json.broken`. Missing keys take their defaults, so the file only needs
+what you want to change:
 
 ```json
 {
   "left": ["launcher", "workspaces", "taskbar"],
-  "right": ["stats", "media", "lang", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"],
+  "right": ["stats", "media", "lang", "tray", "wallpaper", "quota", "network", "battery", "volume", "clock", "control"],
   "accent": "#4cc2ff",
   "plugins": {
     "launcher":  { "hotkey": "Alt+Space" },
     "wallpaper": { "dir": "C:\\Users\\you\\Pictures\\Wallpapers", "hotkey": "Alt+E" },
     "quota":     { "script": "C:\\Tools\\claude-quota\\fetch-usage.ps1" },
-    "clock":     { "h24": true, "date": false }
+    "clock":     { "h24": true, "date": false },
+    "network":   { "name": false }
   }
 }
 ```
@@ -99,6 +103,17 @@ with Windows, turn on *Start with Windows* in the General tab.
 - Workspaces follow komorebi while it runs (rbar subscribes to it over a named pipe) and Windows'
   virtual desktops otherwise. Windows has no public API to switch desktops, so rbar presses
   <kbd>Ctrl</kbd>+<kbd>Win</kbd>+<kbd>←</kbd>/<kbd>→</kbd> for you.
-- rbar is DPI-unaware and its sizes are fixed pixels, so it is sharpest at 100% display scaling.
+- On Windows 11 24H2 and later, Windows only tells apps the Wi-Fi name when they may use your
+  location (Settings > Privacy & security > Location, *Let desktop apps access your location*).
+  Without it the Network plugin still shows Wi-Fi, and shows "Wi-Fi" for the name. Windows counts
+  that query as a location read (rbar may appear under recent location activity), so rbar asks at
+  most every 30 seconds, and only every 10 minutes once Windows refuses.
+- rbar draws itself at the display scaling of the primary screen as it was when rbar started, so
+  it is sharp at 125%, 150% and so on. After changing the scaling, restart rbar (some Windows versions
+  need a sign-out first); until then Windows stretches it and it looks blurry. Popups opened on another screen with a different scaling are
+  stretched by Windows too (the bar itself is always on the primary screen).
 - The folder and file pickers in settings run as a short-lived `rbar --pick` process, so the
   shell's dialog libraries never load into the bar itself.
+- Store apps reach the launcher and the taskbar through a cache in `%LOCALAPPDATA%\rbar\apps\`
+  (names and icons), which a short-lived `rbar --apps` process rebuilds from `shell:AppsFolder`
+  at startup and when the search opens with a cache over 10 minutes old.

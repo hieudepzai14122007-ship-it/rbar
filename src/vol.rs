@@ -28,7 +28,7 @@ struct App { vols: Vec<ISimpleAudioVolume>, icon: HICON, level: f32, muted: bool
 
 struct Vol {
     win: HWND,
-    x: i32,
+    x: i32, // on screen, physical; everything else here is logical
     y: i32,
     devs: Vec<(String, String)>, // (id, name)
     current: String,
@@ -155,13 +155,12 @@ fn height(v: &Vol) -> i32 {
 
 unsafe fn paint(v: &mut Vol) {
     let ht = height(v);
-    let Some(mut k) = Canvas::new(W, ht) else { return };
+    let Some(mut k) = Canvas::new(px(W), px(ht)) else { return };
     let dc = k.dc;
     let hov = |h: Hit| v.hover == Some(h);
     let mut hits = Vec::new();
     let mut hit = |x0: i32, y0: i32, x1: i32, y1: i32, h: Hit| hits.push((RECT { left: x0, top: y0, right: x1, bottom: y1 }, h));
-    k.pill(0, W, 0, ht, 8.0, EDGE);
-    k.pill(1, W - 1, 1, ht - 1, 7.0, BG);
+    k.boxed(0, W, 0, ht, 8.0, EDGE, BG);
     let mut y = PAD;
 
     // output devices, current one highlighted
@@ -193,7 +192,7 @@ unsafe fn paint(v: &mut Vol) {
         for (i, a) in v.apps.iter().enumerate() {
             let (y0, ix) = (top + 8 + i as i32 * APP_H, PAD + 8);
             if hov(Hit::Icon(i)) { k.pill(ix, ix + 40, y0, y0 + 40, 6.0, ICON_HOVER) }
-            let _ = DrawIconEx(dc, ix + 12, y0 + 12, a.icon, 16, 16, 0, None, DI_NORMAL);
+            k.draw_icon(ix + 12, y0 + 12, a.icon, 16); // the shell's small icon: already the scaled size
             if a.muted { grey(&mut k, ix + 12, y0 + 12, 16, APPS_BG) }
             hit(ix, y0, ix + 40, y0 + 40, Hit::Icon(i));
             let (sx0, sx1) = (ix + 40 + 8 + 8, W - PAD - 16);
@@ -207,8 +206,9 @@ unsafe fn paint(v: &mut Vol) {
     k.present(v.win, v.x, v.y);
 }
 
-/// Muted apps: their icon turns grey and faint, like YASB's force_grayscale.
+/// Muted apps: their icon turns grey and faint, like YASB's force_grayscale. `n` square at (x, y), logical.
 unsafe fn grey(k: &mut Canvas, x: i32, y: i32, n: i32, bg: u32) {
+    let (x, y, n) = (px(x), px(y), px(n)); // the square draw_icon covered
     let _ = GdiFlush();
     let ch = |p: u32, s: u32| (p >> s & 0xff) as f32;
     for yy in y..y + n {
@@ -263,7 +263,8 @@ unsafe fn click(v: &mut Vol, h: Hit) {
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+    let (sx, sy) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32); // physical
+    let (x, y) = (lg(sx), lg(sy)); // the mouse in the popup, logical
     let at = |v: &Vol, x: i32, y: i32| v.hits.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, h)| *h);
     match msg {
         WM_MOUSEMOVE => {
@@ -280,6 +281,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let _ = TrackMouseEvent(&mut t);
         }
         WM_MOUSELEAVE => { vol(|v| if v.drag.is_none() { v.hover = None; paint(v) }); }
+        // capture taken away mid-drag: end the drag, or plain moves would keep setting the volume
+        WM_CAPTURECHANGED => { vol(|v| v.drag = None); }
         WM_LBUTTONDOWN => {
             vol(|v| {
                 if let Some(d @ (Hit::Master | Hit::App(_))) = at(v, x, y) {
@@ -301,7 +304,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         // wheel: the slider under the mouse, else the master volume; 2% a step
         WM_MOUSEWHEEL => {
             vol(|v| {
-                let (sx, sy) = (x - v.x, y - v.y);
+                let (sx, sy) = (lg(sx - v.x), lg(sy - v.y)); // screen coords
                 let step = if (wp.0 >> 16) as i16 > 0 { 0.02 } else { -0.02 };
                 match at(v, sx, sy) {
                     Some(Hit::App(i)) => if let Some(a) = v.apps.get_mut(i) {
@@ -324,7 +327,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     LRESULT(0)
 }
 
-/// Open the popup centred under screen x `cx` with its top at `top`, or close it if it is open.
+/// Open the popup centred under screen x `cx` with its top at `top` (physical), or close it if it is open.
 pub(crate) unsafe fn toggle(cx: i32, top: i32) {
     if VOL.with(|v| v.borrow().is_none()) {
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -339,7 +342,7 @@ pub(crate) unsafe fn toggle(cx: i32, top: i32) {
     vol(|v| {
         if IsWindowVisible(v.win).as_bool() { let _ = ShowWindow(v.win, SW_HIDE); return }
         refresh(v);
-        (v.x, v.y, v.hover, v.drag) = ((cx - W / 2).clamp(4, GetSystemMetrics(SM_CXSCREEN) - W - 4), top, None, None);
+        (v.x, v.y, v.hover, v.drag) = ((cx - px(W) / 2).clamp(px(4), GetSystemMetrics(SM_CXSCREEN) - px(W) - px(4)), top, None, None);
         paint(v);
         let _ = ShowWindow(v.win, SW_SHOW);
         let _ = SetForegroundWindow(v.win); // so clicking anywhere else closes it
