@@ -21,13 +21,18 @@ what order, by dragging them around in the settings window.
 
 ## Install
 
-Download `rbar.exe` from the [latest release](https://github.com/hieudepzai14122007-ship-it/rbar/releases/latest),
-put it anywhere (for example `%LOCALAPPDATA%\Programs\rbar\`) and run it. There is no installer and nothing
-else to install. To start it with Windows, turn on *Start with Windows* in the General tab of the settings.
+Download **`rbar-setup-<version>.exe`** from the
+[latest release](https://github.com/hieudepzai14122007-ship-it/rbar/releases/latest) and run it.
+It needs Windows 11, but not admin rights: it installs for your account only, adds rbar to the
+Start menu, and can start it when you sign in. Run a newer setup to update. To remove rbar, use
+*Settings → Apps → Installed apps*.
 
-The exe isn't code-signed, so the first time you run it Windows SmartScreen may say it "protected your PC":
-click *More info*, then *Run anyway*. Some antivirus tools may also flag it, because it registers hotkeys,
-starts with Windows and reads other apps' windows (for the taskbar). To check it yourself, build it from source
+The release also has the bare `rbar.exe`, if you'd rather not install anything: put it anywhere and
+run it, and turn on *Start with Windows* in the settings' General tab if you want.
+
+Neither is code-signed, so Windows may say *Windows protected your PC*. Click **More info**, then
+**Run anyway**. Some antivirus tools may also flag rbar, because it registers hotkeys, starts with
+Windows and reads other apps' windows (for the taskbar). To check it yourself, build it from source
 (see [Build](#build)).
 
 ## Plugins
@@ -117,6 +122,15 @@ cargo test
 The exe is `target\release\rbar.exe`. Run it once and it docks at the top of the primary screen;
 running it again while it's up does nothing (or opens settings with `--settings`). To start it
 with Windows, turn on *Start with Windows* in the General tab.
+
+The installer is an [Inno Setup](https://jrsoftware.org/isinfo.php) script. With Inno Setup 6.3
+or later, `iscc /DAppVersion=0.1.0 installer\rbar.iss` turns the release build into
+`dist\rbar-setup-0.1.0.exe`.
+
+GitHub Actions ([build.yml](.github/workflows/build.yml)) builds rbar, runs the tests and makes
+the installer on every push to `main` and every pull request. Each run keeps the files as a download
+for a while. To ship a version, set `version` in `Cargo.toml`, then push a matching tag
+(`git tag v0.1.0 && git push origin v0.1.0`): that run publishes the release.
 
 ## Notes
 
