@@ -547,6 +547,11 @@ unsafe fn set_hotkey(p: &mut Prefs, keys: String) {
 }
 
 unsafe fn click(p: &mut Prefs, h: Hit) {
+    // clicking anything but the hotkey box ends a recording (and gives the bar its hotkeys back)
+    if p.recording && h != Hit::Opt(Opt::Hotkey) {
+        p.recording = false;
+        settings_changed();
+    }
     match h {
         Hit::Tab(t) => p.tab = t,
         Hit::Close => return hide(p),
@@ -672,6 +677,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let _ = TrackMouseEvent(&mut t);
         }
         WM_MOUSELEAVE => { prefs(|p| if p.drag.is_none() && p.hover.is_some() { p.hover = None; paint(p) }); }
+        // capture taken away mid-drag (Alt+Tab, a popup): cancel it, or the next click anywhere would drop the chip
+        WM_CAPTURECHANGED => {
+            prefs(|p| {
+                p.press = None;
+                if p.drag.take().is_some() { paint(p) }
+            });
+        }
         WM_LBUTTONDOWN => {
             prefs(|p| if let Some(Hit::Chip(n)) = at(p, x, y) {
                 p.press = Some((n, x, y));
@@ -679,7 +691,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             });
         }
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
             let hit = prefs(|p| {
                 if let Some(d) = p.drag.take() {
                     if let Some((z, i)) = d.target {
@@ -697,6 +708,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     at(p, x, y)
                 }
             }).flatten();
+            let _ = ReleaseCapture(); // after the drop: losing capture cancels a drag (below)
             // menus inside click() need the state unborrowed, so take it out first
             if let Some(hit) = hit {
                 if let Some(mut p) = PREFS.with(|s| s.borrow_mut().take()) {

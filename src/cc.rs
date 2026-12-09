@@ -413,6 +413,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let _ = TrackMouseEvent(&mut t);
         }
         WM_MOUSELEAVE => { cc(|c| { if c.drag.is_none() { c.hover = None; paint(c) } }); }
+        // capture taken away mid-drag (Win key, a popup): end the drag, or plain moves would keep setting levels
+        WM_CAPTURECHANGED => { cc(|c| c.drag = None); }
         WM_LBUTTONDOWN => {
             cc(|c| {
                 if let Some(Hit::Slider(i)) = at(c) {
@@ -486,7 +488,7 @@ pub(crate) unsafe fn toggle(right: i32, top: i32) {
     }
     cc(|c| {
         if IsWindowVisible(c.win).as_bool() { return hide(c) }
-        (c.x, c.y, c.hover) = (right - W, top, None);
+        (c.x, c.y, c.hover, c.drag) = (right - W, top, None, None); // a drag cut short last time must not carry on
         refresh(c);
         paint(c);
         read_brightness(c.win);

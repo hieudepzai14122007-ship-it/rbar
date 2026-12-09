@@ -123,6 +123,12 @@ pub(crate) fn load() {
 pub(crate) fn reload_if_changed() -> bool {
     let now = modified();
     if now == *SEEN.lock().unwrap_or_else(|e| e.into_inner()) { return false }
+    // A typo mid-edit, or an editor's half-written save: keep the settings we have. Falling back to
+    // the defaults here would also let the next change in the settings window write them over the file.
+    if std::fs::read_to_string(file()).is_ok_and(|text| serde_json::from_str::<Settings>(&text).is_err()) {
+        *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        return false;
+    }
     let before = cfg().clone();
     load();
     *cfg() != before

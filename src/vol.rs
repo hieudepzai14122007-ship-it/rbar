@@ -280,6 +280,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let _ = TrackMouseEvent(&mut t);
         }
         WM_MOUSELEAVE => { vol(|v| if v.drag.is_none() { v.hover = None; paint(v) }); }
+        // capture taken away mid-drag: end the drag, or plain moves would keep setting the volume
+        WM_CAPTURECHANGED => { vol(|v| v.drag = None); }
         WM_LBUTTONDOWN => {
             vol(|v| {
                 if let Some(d @ (Hit::Master | Hit::App(_))) = at(v, x, y) {

@@ -157,6 +157,7 @@ unsafe fn set_alpha(g: &Gal) {
 // ---------------------------------------------------------------- gallery window
 
 unsafe fn close(g: &mut Gal, apply: Option<PathBuf>) {
+    if g.closing { return } // already fading out: a click elsewhere mustn't cancel the picked wallpaper
     g.closing = true;
     g.apply = apply;
 }

@@ -78,7 +78,7 @@ enum Kind { Launch, Ws(usize), Task(usize), Stats, Media, Lang, Tray, Wall, Quot
 #[derive(Clone, Copy)]
 enum Btn { Left, Middle, Right, WheelUp, WheelDown }
 
-struct Task { key: String, wins: Vec<HWND>, icon: HICON }
+struct Task { key: String, wins: Vec<HWND>, icon: HICON, icon_from: HWND } // icon_from: the window lending the icon, null for the exe's own
 struct Item { x0: i32, x1: i32, kind: Kind }
 struct Part { font: usize, text: String, color: u32, gap: i32 }
 struct Seg { kind: Kind, pad: i32, parts: Vec<Part> }
@@ -442,20 +442,21 @@ unsafe fn exe_of(h: HWND) -> String {
     format!("pid:{pid}")
 }
 
-unsafe fn icon_of(h: HWND, exe: &str) -> HICON {
+/// The icon for window `h` and the window it belongs to (null when it is our own copy of the exe's).
+unsafe fn icon_of(h: HWND, exe: &str) -> (HICON, HWND) {
     for kind in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
         let mut r = 0usize;
         SendMessageTimeoutW(h, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut r));
-        if r != 0 { return HICON(r as *mut c_void) }
+        if r != 0 { return (HICON(r as *mut c_void), h) }
     }
     for idx in [GCLP_HICONSM, GCLP_HICON] {
         let r = GetClassLongPtrW(h, idx);
-        if r != 0 { return HICON(r as *mut c_void) }
+        if r != 0 { return (HICON(r as *mut c_void), h) }
     }
     // ponytail: exe icons are never freed (one small icon per distinct app ever opened).
     let mut fi = SHFILEINFOW::default();
     SHGetFileInfoW(PCWSTR(wide(exe).as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut fi), size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
-    fi.hIcon
+    (fi.hIcon, HWND::default())
 }
 
 /// One entry per running exe, in first-seen order; windows inside an entry are in z-order.
@@ -470,12 +471,18 @@ unsafe fn refresh_tasks(st: &mut St) {
         match st.tasks.iter_mut().find(|t| t.key == key) {
             Some(t) => t.wins.push(h),
             None => {
-                let icon = icon_of(h, &key);
-                st.tasks.push(Task { key, wins: vec![h], icon });
+                let (icon, icon_from) = icon_of(h, &key);
+                st.tasks.push(Task { key, wins: vec![h], icon, icon_from });
             }
         }
     }
     st.tasks.retain(|t| !t.wins.is_empty());
+    for t in &mut st.tasks {
+        // the window that lent the icon has closed (the app's other windows remain): its icon may be gone too
+        if !t.icon_from.is_invalid() && !t.wins.contains(&t.icon_from) {
+            (t.icon, t.icon_from) = icon_of(t.wins[0], &t.key);
+        }
+    }
     st.fg = GetForegroundWindow();
 }
 
@@ -1027,7 +1034,7 @@ unsafe fn on_tray_msg(m: &TrayMsg) {
         IsWindowVisible(t.popup).as_bool()
     });
     if visible == Some(true) { tray(|t| paint_tray(t)); }
-    with(|st| paint(st)); // the keyboard plugin may show UniKey's new mode
+    with(|st| repaint_if_changed(st)); // the keyboard plugin may show UniKey's new mode
 }
 
 unsafe extern "system" fn spy_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1242,7 +1249,7 @@ unsafe fn dock(st: &mut St) {
 unsafe fn tick(st: &mut St) {
     st.ticks += 1;
     // ask the server for fresh numbers every minute; pick up any rewrite of the file within a tick
-    if st.ticks % 30 == 1 { fetch_quota() }
+    if st.ticks % 30 == 1 && cfg().has("quota") { fetch_quota() }
     let seen = quota_file().metadata().and_then(|m| m.modified()).ok();
     if seen != st.quota_seen {
         st.quota_seen = seen;
