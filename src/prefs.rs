@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 /// Every plugin: id, name in the window, Segoe Fluent Icons glyph. In their default order.
 /// Script plugins ("script:<name>", from settings.json) come on top of these.
-pub(crate) const PLUGINS: [(&str, &str, char); 13] = [
+pub(crate) const PLUGINS: [(&str, &str, char); 14] = [
     ("launcher", "Launcher", '\u{E71E}'),
     ("workspaces", "Workspaces", '\u{E7C4}'),
     ("taskbar", "Taskbar", '\u{E8A9}'),
@@ -17,6 +17,7 @@ pub(crate) const PLUGINS: [(&str, &str, char); 13] = [
     ("tray", "Tray", '\u{E972}'),
     ("wallpaper", "Wallpaper", '\u{E7AA}'),
     ("quota", "Claude quota", '\u{EC4A}'),
+    ("network", "Network", '\u{E701}'),
     ("battery", "Battery", '\u{E83F}'),
     ("volume", "Volume", '\u{E995}'),
     ("clock", "Clock", '\u{E823}'),
@@ -48,7 +49,7 @@ const OK: u32 = 0x4ade80;
 const WM_PICKED: u32 = WM_APP + 30;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Opt { H24, Date, Folder, Script, Hotkey, AddRemove }
+enum Opt { H24, Date, NetName, Folder, Script, Hotkey, AddRemove }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit { Tab(u8), Close, EditFile, Chip(usize), Opt(Opt), Swatch(usize), Startup, OpenFolder, Reset }
@@ -465,6 +466,10 @@ unsafe fn options_panel(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits:
             row_toggle(k, y + 36, "Show date", s.plugins.clock.date, Opt::Date);
             label(dc, F_TEXT11, x0 + 16, y + 70, "Middle click on the clock flips the date.", MUTED, false);
         }
+        "network" => {
+            row_toggle(k, y, "Show network name", s.plugins.network.name, Opt::NetName);
+            label(dc, F_TEXT11, x0 + 16, y + 34, "Middle click on the icon flips the name.", MUTED, false);
+        }
         "wallpaper" => {
             let rc = path_field(k, y, "Wallpaper folder", &s.plugins.wallpaper.dir, hov(Hit::Opt(Opt::Folder)));
             hits.push((rc, Hit::Opt(Opt::Folder)));
@@ -598,6 +603,7 @@ unsafe fn click(p: &mut Prefs, h: Hit) {
             match o {
                 Opt::H24 => settings::update(|s| s.plugins.clock.h24 = !s.plugins.clock.h24),
                 Opt::Date => settings::update(|s| s.plugins.clock.date = !s.plugins.clock.date),
+                Opt::NetName => settings::update(|s| s.plugins.network.name = !s.plugins.network.name),
                 Opt::Folder | Opt::Script => return ask_path(p.win, o),
                 Opt::Hotkey => {
                     (p.recording, p.clash) = (true, None);

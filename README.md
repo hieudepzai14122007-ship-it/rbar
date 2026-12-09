@@ -21,6 +21,7 @@ what order, by dragging them around in the settings window.
 | Tray | Arrow that opens the tray icons | The apps' own tray menus |
 | Wallpaper | Picture icon | Wallpaper gallery (also <kbd>Alt</kbd>+<kbd>E</kbd>); right click picks a random one |
 | Claude quota | 5-hour and 7-day usage pies | Shows reset times; right click refreshes |
+| Network | Wi-Fi with its signal bars, Ethernet, or offline; a warning icon when there's no internet. Optionally the network name | Windows' network list; middle click flips the name |
 | Battery | Level and charging state | Shows time remaining |
 | Volume | Speaker icon | Volume panel with per-app sliders; right click mutes, wheel changes volume |
 | Clock | Time, optionally the date | Opens the notification center; middle click flips the date |
@@ -35,8 +36,8 @@ Open the settings window from the bar's right-click menu, rbar's tray icon, or w
 - **Layout**: three zones, *Left island*, *Right island* and *Available* (not on the bar). Drag a
   chip to reorder it, move it to the other island, or drop it on Available to hide it. Esc cancels
   a drag. Click a chip to see that plugin's options.
-- **Options**: clock format and date, the wallpaper folder and gallery hotkey, the search hotkey,
-  the quota script. Hotkeys are recorded: click the box and press the new combination.
+- **Options**: clock format and date, the network name, the wallpaper folder and gallery hotkey,
+  the search hotkey, the quota script. Hotkeys are recorded: click the box and press the new combination.
 - **General**: accent colour, start with Windows, the settings file, reset everything.
 
 ![Dragging a plugin](docs/settings-drag.png)
@@ -50,13 +51,14 @@ what you want to change:
 ```json
 {
   "left": ["launcher", "workspaces", "taskbar"],
-  "right": ["stats", "media", "lang", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"],
+  "right": ["stats", "media", "lang", "tray", "wallpaper", "quota", "network", "battery", "volume", "clock", "control"],
   "accent": "#4cc2ff",
   "plugins": {
     "launcher":  { "hotkey": "Alt+Space" },
     "wallpaper": { "dir": "C:\\Users\\you\\Pictures\\Wallpapers", "hotkey": "Alt+E" },
     "quota":     { "script": "C:\\Tools\\claude-quota\\fetch-usage.ps1" },
-    "clock":     { "h24": true, "date": false }
+    "clock":     { "h24": true, "date": false },
+    "network":   { "name": false }
   }
 }
 ```
@@ -101,6 +103,9 @@ with Windows, turn on *Start with Windows* in the General tab.
 - Workspaces follow komorebi while it runs (rbar subscribes to it over a named pipe) and Windows'
   virtual desktops otherwise. Windows has no public API to switch desktops, so rbar presses
   <kbd>Ctrl</kbd>+<kbd>Win</kbd>+<kbd>←</kbd>/<kbd>→</kbd> for you.
+- On Windows 11 24H2 and later, Windows only tells apps the Wi-Fi name when they may use your
+  location (Settings > Privacy & security > Location, *Let desktop apps access your location*).
+  Without it the Network plugin still shows Wi-Fi, and shows "Wi-Fi" for the name.
 - rbar is DPI-unaware and its sizes are fixed pixels, so it is sharpest at 100% display scaling.
 - The folder and file pickers in settings run as a short-lived `rbar --pick` process, so the
   shell's dialog libraries never load into the bar itself.

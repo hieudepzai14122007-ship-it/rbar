@@ -68,6 +68,7 @@ static KOMOREBI_MON: AtomicU32 = AtomicU32::new(0); // komorebi's index for the 
 mod apps;
 mod cc;
 mod media;
+mod net;
 mod prefs;
 mod search;
 mod settings;
@@ -76,13 +77,15 @@ mod wall;
 use settings::cfg;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind { Launch, Ws(usize), Task(usize), Stats, Media, Lang, Tray, Wall, Quota, Battery, Volume, Clock, Control, Script(usize) }
+enum Kind { Launch, Ws(usize), Task(usize), Stats, Media, Lang, Tray, Wall, Quota, Network, Battery, Volume, Clock, Control, Script(usize) }
 #[derive(Clone, Copy)]
 enum Btn { Left, Middle, Right, WheelUp, WheelDown }
 
 struct Task { key: String, wins: Vec<HWND>, icon: HICON, icon_from: HWND } // icon_from: the window lending the icon, null for ours (the exe's, a Store app's cached one)
 struct Item { x0: i32, x1: i32, kind: Kind }
 struct Part { font: usize, text: String, color: u32, gap: i32 }
+/// As a part's gap: the next part is drawn on top of this one (layered icon glyphs).
+const OVER: i32 = i32::MIN;
 struct Seg { kind: Kind, pad: i32, parts: Vec<Part> }
 
 struct St {
@@ -100,10 +103,12 @@ struct St {
     quota_alt: bool,
     bat_alt: bool,
     clock_alt: bool,
+    net_alt: bool, // middle click flips the network name
     muted: bool,
     vol: Option<IAudioEndpointVolume>,
     stats: Option<Stats>, // CPU / RAM / network readout, while the "stats" plugin is on the bar
     media: Option<media::Now>, // what's playing, while the "media" plugin is on the bar
+    net: Option<net::Net>, // how we're connected, while the "network" plugin is on the bar
     ticks: u32,
     sig: String,
 }
@@ -600,6 +605,7 @@ unsafe fn settings_changed() {
     with(|st| {
         register_hotkeys(st.hwnd);
         st.stats = cfg().has("stats").then(|| sample_stats(st.stats.as_ref()));
+        st.net = cfg().has("network").then(|| net::read());
         paint(st);
     });
     prefs::refresh();
@@ -675,6 +681,7 @@ unsafe fn seg(st: &St, id: &str) -> Option<Seg> {
         "tray" => Some(Seg { kind: Kind::Tray, pad: 8, parts: vec![part(F_SMALL, '\u{E972}', ICON, 0)] }),
         "wallpaper" => icon(Kind::Wall, '\u{E7AA}'),
         "quota" => Some(Seg { kind: Kind::Quota, pad: 6, parts: quota_parts(st) }),
+        "network" => st.net.as_ref().map(|n| net::seg(n, cfg().plugins.network.name != st.net_alt)),
         "battery" => battery_seg(st),
         "volume" => icon(Kind::Volume, if st.muted { '\u{E74F}' } else { '\u{E995}' }),
         "clock" => Some(Seg { kind: Kind::Clock, pad: 11, parts: vec![part(F_TEXT, clock_text(st), FG, 0)] }),
@@ -922,12 +929,13 @@ unsafe fn place(st: &St, c: &mut Canvas, id: &str, x: i32, items: &mut Vec<Item>
         }
         _ => {
             let Some(seg) = seg(st, id) else { return x };
-            let width: i32 = 2 * seg.pad + seg.parts.iter().map(|p| text(dc, font(p.font), 0, &p.text, 0, false) + p.gap).sum::<i32>();
+            let step = |w: i32, gap: i32| if gap == OVER { 0 } else { w + gap };
+            let width: i32 = 2 * seg.pad + seg.parts.iter().map(|p| step(text(dc, font(p.font), 0, &p.text, 0, false), p.gap)).sum::<i32>();
             if draw {
                 if seg.kind == Kind::Stats { c.pill(x + 2, x + width - 2, 7, H - 7, 10.0, 0x0d0d0d) }
                 if st.hover == Some(seg.kind) { c.pill(x, x + width, 4, H - 4, 14.0, PILL) }
                 let mut cx = x + seg.pad;
-                for p in &seg.parts { cx += text(dc, font(p.font), cx, &p.text, p.color, true) + p.gap }
+                for p in &seg.parts { cx += step(text(dc, font(p.font), cx, &p.text, p.color, true), p.gap) }
                 items.push(Item { x0: x, x1: x + width, kind: seg.kind });
             }
             x + width
@@ -1296,6 +1304,7 @@ unsafe fn tick(st: &mut St) {
         prefs::refresh();
     }
     st.stats = cfg().has("stats").then(|| sample_stats(st.stats.as_ref()));
+    st.net = cfg().has("network").then(|| net::read());
     run_due_scripts(st.hwnd.0 as isize);
     // ponytail: polls the media sessions every tick; subscribe to their change events if it ever shows in CPU
     if cfg().has("media") { media::send(media::Cmd::Refresh, st.hwnd) } else { st.media = None }
@@ -1339,6 +1348,8 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
         (Some(Quota), Right) => {
             fetch_quota();
         }
+        (Some(Network), Left) => shell("ms-availablenetworks:"),
+        (Some(Network), Middle) => st.net_alt = !st.net_alt,
         (Some(Battery), Left) => st.bat_alt = !st.bat_alt,
         (Some(Volume), Left) => {
             let icon = st.items.iter().find(|i| i.kind == Volume).map_or(st.w / 2, |i| (i.x0 + i.x1) / 2);
@@ -1545,7 +1556,7 @@ fn main() {
         ST.with(|s| {
             *s.borrow_mut() = Some(St {
                 hwnd, x: 0, y: 0, w: 0, tasks: Vec::new(), fg: HWND::default(), ws: (0, 0), items: Vec::new(), hover: None,
-                quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, muted: false, vol: None, stats: None, media: None, ticks: 0, sig: String::new(),
+                quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, net_alt: false, muted: false, vol: None, stats: None, media: None, net: None, ticks: 0, sig: String::new(),
             })
         });
         with(|st| {
@@ -1611,7 +1622,9 @@ mod tests {
     fn idle_bar() -> St {
         St {
             hwnd: HWND::default(), x: 0, y: 0, w: 1920, tasks: Vec::new(), fg: HWND::default(), ws: (3, 1), items: Vec::new(), hover: None,
-            quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, muted: false, vol: None, stats: None, media: None, ticks: 0, sig: String::new(),
+            quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, net_alt: false, muted: false, vol: None, stats: None, media: None,
+            net: Some(net::Net { link: net::Link::Wired, internet: true }), // fixed, whatever this machine is on
+            ticks: 0, sig: String::new(),
         }
     }
 
@@ -1625,7 +1638,7 @@ mod tests {
             let mut c = Canvas::new(1920, H).unwrap();
             let (items, left_end, right_start) = islands(&idle_bar(), &mut c, &s.left, &s.right);
             use Kind::*;
-            assert_eq!(kinds(&items), [Launch, Ws(0), Ws(1), Ws(2), Lang, Tray, Wall, Quota, Volume, Clock, Control]);
+            assert_eq!(kinds(&items), [Launch, Ws(0), Ws(1), Ws(2), Lang, Tray, Wall, Quota, Network, Volume, Clock, Control]);
             assert_eq!(items[0].x0, 0);
             assert_eq!(items.last().unwrap().x1, 1920); // right island ends at the screen edge
             assert!(left_end < right_start);

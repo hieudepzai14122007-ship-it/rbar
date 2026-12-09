@@ -25,6 +25,7 @@ pub(crate) struct Plugins {
     pub wallpaper: Wallpaper,
     pub quota: Quota,
     pub clock: Clock,
+    pub network: Network,
     /// Script plugins by name; on the bar as "script:<name>".
     pub scripts: BTreeMap<String, Script>,
 }
@@ -41,6 +42,10 @@ pub(crate) struct Quota { pub script: String }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub(crate) struct Clock { pub h24: bool, pub date: bool }
+/// `name`: the Wi-Fi name (or "Ethernet") after the icon.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub(crate) struct Network { pub name: bool }
 /// Runs `cmd` every `every` seconds and shows the first line it prints; a click runs `click`.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -51,7 +56,7 @@ impl Default for Settings {
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
         Settings {
             left: ids(&["launcher", "workspaces", "taskbar"]),
-            right: ids(&["media", "lang", "tray", "wallpaper", "quota", "battery", "volume", "clock", "control"]),
+            right: ids(&["media", "lang", "tray", "wallpaper", "quota", "network", "battery", "volume", "clock", "control"]),
             accent: "#4cc2ff".into(),
             plugins: Plugins::default(),
         }
@@ -64,6 +69,7 @@ impl Default for Plugins {
             wallpaper: Wallpaper { dir: r"C:\Users\admin\OneDrive\Pictures\Smol Folder".into(), hotkey: "Alt+E".into() },
             quota: Quota { script: r"C:\Tools\claude-quota\fetch-usage.ps1".into() },
             clock: Clock::default(),
+            network: Network::default(),
             scripts: BTreeMap::new(),
         }
     }
@@ -193,6 +199,8 @@ mod tests {
         assert_eq!(s.right, ["clock"]);
         assert!(!s.plugins.clock.h24 && !s.plugins.clock.date);
         assert_eq!(s.plugins.wallpaper, Wallpaper::default()); // sibling plugin untouched
+        assert!(!s.plugins.network.name);
+        assert!(parse(r#"{"plugins":{"network":{"name":true}}}"#).plugins.network.name);
         assert_eq!(s.left, Settings::default().left);
         assert_eq!(parse("not json"), Settings::default());
         assert!(!parses("not json") && !parses("") && !parses(r#"{"plugins":{"clock":{"h24":"yes"}}}"#)); // wrong type
