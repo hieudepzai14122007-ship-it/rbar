@@ -1,13 +1,13 @@
-//! Spotlight-style app search: a floating bar near the top of the screen. Type to filter Start Menu
-//! shortcuts and Store apps (from the cache apps.rs keeps); Up / Down pick, Enter or click launches,
-//! Esc or clicking elsewhere closes. Apps launched from here rank first the next time they match
-//! (kept in %LOCALAPPDATA%\rbar-recent.json).
+//! The launcher: a floating window near the top of the screen. Empty, it shows the apps used most
+//! recently and every app by name; typing filters Start Menu shortcuts and Store apps (names and icons
+//! come from the cache apps.rs keeps). Arrows pick, Enter or click launches, Esc or clicking elsewhere
+//! closes. When each app was last used, launched from here or not, is kept in
+//! %LOCALAPPDATA%\rbar-recent.json.
 
 use super::*;
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
-    sync::mpsc,
+    path::PathBuf,
 };
 
 const W: i32 = 680;
@@ -16,6 +16,13 @@ const ROW: i32 = 44;
 const PAD: i32 = 6; // around the result list
 const ROWS: usize = 7;
 const RADIUS: f32 = 14.0;
+// with nothing typed: a row of recent apps, then all of them in columns
+const RECENT: usize = 8;
+const TILE: i32 = 98;
+const HEAD: i32 = 36; // a section's title
+const COLS: usize = 3;
+const LINE: i32 = 40; // a row of the list
+const LINES: usize = 7; // rows in view
 
 struct Search {
     win: HWND,
@@ -23,20 +30,17 @@ struct Search {
     y: i32,
     apps: Vec<(String, Target)>,
     query: String,
-    hits: Vec<usize>, // indexes into apps, best first
+    hits: Vec<usize>, // indexes into apps: matches, best first; with nothing typed the recent ones, then all
+    recent: usize, // how many of `hits` are the recent ones; 0 while searching
+    scroll: usize, // first row of the list in view
     sel: usize,
     mouse: (i32, i32), // last cursor position seen, to ignore moves Windows makes up when we resize
-    icons: HashMap<PathBuf, Option<HICON>>, // None while the loader thread fetches it
-    ask: mpsc::Sender<PathBuf>,
-    got: mpsc::Receiver<(PathBuf, isize)>,
-    recent: HashMap<String, i64>, // lowercase app name -> when it was last launched from here
+    icons: HashMap<(String, i32), Option<Vec<u8>>>, // by app and size; None if not cached (yet)
 }
 
 /// What a result launches: a Start Menu shortcut, or a packaged (Store) app by its AppUserModelID.
 #[derive(Clone, PartialEq, Debug)]
 enum Target { Link(PathBuf), Store(String) }
-
-const WM_ICON: u32 = WM_APP + 20; // the loader thread has an icon ready
 
 thread_local!(static SEARCH: RefCell<Option<Search>> = const { RefCell::new(None) });
 
@@ -44,11 +48,53 @@ fn search<T>(f: impl FnOnce(&mut Search) -> T) -> Option<T> {
     SEARCH.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
 }
 
+// ---------------------------------------------------------------- recently used
+
+struct Recent {
+    used: HashMap<String, i64>, // lowercase app name -> when it was last used
+    saved: i64,
+    front: String, // taskbar key of the app in front
+    links: Vec<apps::Link>,
+    store: Vec<apps::App>,
+}
+thread_local!(static LAST_USED: RefCell<Option<Recent>> = const { RefCell::new(None) });
+
+fn recent<T>(f: impl FnOnce(&mut Recent) -> T) -> T {
+    LAST_USED.with(|r| f(r.borrow_mut().get_or_insert_with(|| Recent {
+        used: std::fs::read_to_string(recent_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        saved: 0, front: String::new(), links: apps::load_links(), store: apps::load(),
+    })))
+}
+
+impl Recent {
+    fn touch(&mut self, name: &str) {
+        // always later than the rest, so two switches within a second keep their order
+        let t = self.used.values().max().map_or(0, |m| m + 1).max(now());
+        self.used.insert(name.to_lowercase(), t);
+    }
+    fn save(&mut self) {
+        self.saved = now();
+        let _ = std::fs::write(recent_file(), serde_json::to_string(&self.used).unwrap_or_default());
+    }
+}
+
+/// The app with this taskbar key came to the front.
+pub(crate) fn used(key: &str) {
+    recent(|r| {
+        if r.front == key { return }
+        r.front = key.into();
+        let Some(name) = apps::name_of(key, &r.links, &r.store) else { return };
+        r.touch(&name);
+        // ponytail: written at most once a minute, so a crash can lose the last minute's order
+        if now() - r.saved >= 60 { r.save() }
+    })
+}
+
 // ---------------------------------------------------------------- index + ranking
 
 /// Every .lnk / .url under both Start Menus, one per name.
 // ponytail: rescanned on every open (a few hundred files, ~ms).
-fn scan() -> Vec<(String, PathBuf)> {
+pub(crate) fn scan() -> Vec<(String, PathBuf)> {
     let mut dirs: Vec<PathBuf> = ["ProgramData", "APPDATA"].iter()
         .filter_map(|v| std::env::var(v).ok())
         .map(|r| PathBuf::from(r).join(r"Microsoft\Windows\Start Menu\Programs"))
@@ -77,7 +123,11 @@ fn merge(links: Vec<(String, PathBuf)>, store: Vec<apps::App>) -> Vec<(String, T
     out
 }
 
-fn all_apps() -> Vec<(String, Target)> { merge(scan(), apps::load()) }
+fn all_apps() -> Vec<(String, Target)> {
+    let mut all = merge(scan(), apps::load());
+    all.sort_by_cached_key(|(n, _)| n.to_lowercase());
+    all
+}
 
 /// How well `name` matches `q`, higher is better: prefix 4, a word's start 3, initials 2
 /// ("vsc" for Visual Studio Code), anywhere 1.
@@ -103,60 +153,95 @@ fn rank(score: u32, last_used: i64, name_len: usize) -> impl Ord {
 
 fn recent_file() -> String { std::env::var("LOCALAPPDATA").unwrap_or_default() + r"\rbar-recent.json" }
 
-fn load_recent() -> HashMap<String, i64> {
-    std::fs::read_to_string(recent_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+/// Indexes of the apps used most recently, latest first.
+fn latest(apps: &[(String, Target)], used: &HashMap<String, i64>) -> Vec<usize> {
+    let mut v: Vec<(i64, usize)> = apps.iter().enumerate().filter_map(|(i, (n, _))| Some((*used.get(&n.to_lowercase())?, i))).collect();
+    v.sort_by_key(|&(t, _)| std::cmp::Reverse(t));
+    v.into_iter().take(RECENT).map(|(_, i)| i).collect()
 }
 
 fn refilter(s: &mut Search) {
-    let mut hits: Vec<(u32, usize)> = s.apps.iter().enumerate().filter_map(|(i, (n, _))| Some((score(n, &s.query)?, i))).collect();
-    hits.sort_by_key(|&(sc, i)| {
-        let name = &s.apps[i].0;
-        rank(sc, s.recent.get(&name.to_lowercase()).copied().unwrap_or(0), name.len())
-    });
-    s.hits = hits.into_iter().take(ROWS).map(|(_, i)| i).collect();
-    s.sel = 0;
+    (s.sel, s.scroll) = (0, 0);
+    recent(|r| {
+        if s.query.trim().is_empty() {
+            s.hits = latest(&s.apps, &r.used);
+            s.recent = s.hits.len();
+            s.hits.extend(0..s.apps.len());
+            return;
+        }
+        let mut hits: Vec<(u32, usize)> = s.apps.iter().enumerate().filter_map(|(i, (n, _))| Some((score(n, &s.query)?, i))).collect();
+        hits.sort_by_key(|&(sc, i)| {
+            let name = &s.apps[i].0;
+            rank(sc, r.used.get(&name.to_lowercase()).copied().unwrap_or(0), name.len())
+        });
+        s.hits = hits.into_iter().take(ROWS).map(|(_, i)| i).collect();
+        s.recent = 0;
+    })
+}
+
+// ---------------------------------------------------------------- layout
+
+fn home(s: &Search) -> bool { s.query.trim().is_empty() }
+
+/// Top of the list of all apps, under the search row and the recent apps if there are any.
+fn list_top(recent: usize) -> i32 { TOP + 1 + HEAD + if recent == 0 { 0 } else { TILE + 12 + 1 + HEAD } }
+
+/// Where app `i` of the empty launcher is: left, right, top, bottom. None if scrolled out of view.
+fn cell(i: usize, recent: usize, scroll: usize) -> Option<(i32, i32, i32, i32)> {
+    let across = |k: usize, n: usize| PAD + (W - 2 * PAD) * k as i32 / n as i32;
+    if i < recent {
+        let y = TOP + 1 + HEAD;
+        return Some((across(i, RECENT), across(i + 1, RECENT), y, y + TILE));
+    }
+    let (row, col) = ((i - recent) / COLS, (i - recent) % COLS);
+    let y = list_top(recent) + row.checked_sub(scroll).filter(|r| *r < LINES)? as i32 * LINE;
+    Some((across(col, COLS), across(col + 1, COLS), y, y + LINE))
+}
+
+/// The selection after an arrow key in the empty launcher: `n` items, the first `recent` in one row.
+fn step(key: VIRTUAL_KEY, i: usize, recent: usize, n: usize) -> usize {
+    match key {
+        VK_LEFT => i.saturating_sub(1),
+        VK_RIGHT => (i + 1).min(n.saturating_sub(1)),
+        VK_DOWN if i < recent => if recent < n { (recent + i * COLS / RECENT).min(n - 1) } else { i },
+        VK_DOWN => if i + COLS < n { i + COLS } else { i },
+        VK_UP if i < recent => i,
+        VK_UP if i < recent + COLS => if recent == 0 { i } else { (((i - recent) * 2 + 1) * RECENT / (2 * COLS)).min(recent - 1) },
+        VK_UP => i - COLS,
+        _ => i,
+    }
+}
+
+fn list_rows(s: &Search) -> usize { (s.hits.len() - s.recent).div_ceil(COLS) }
+fn max_scroll(s: &Search) -> usize { list_rows(s).saturating_sub(LINES) }
+
+/// Scroll the list just enough to show the selected app.
+fn reveal(s: &mut Search) {
+    if let Some(row) = s.sel.checked_sub(s.recent).map(|i| i / COLS) { s.scroll = s.scroll.clamp((row + 1).saturating_sub(LINES), row) }
+}
+
+fn height(s: &Search) -> i32 {
+    if home(s) { return list_top(s.recent) + LINES as i32 * LINE + PAD }
+    if s.hits.is_empty() { TOP } else { TOP + 1 + 2 * PAD + ROW * s.hits.len() as i32 }
+}
+
+fn item_at(s: &Search, x: i32, y: i32) -> Option<usize> {
+    if home(s) {
+        return (0..s.hits.len()).find(|&i| cell(i, s.recent, s.scroll).is_some_and(|(x0, x1, y0, y1)| (x0..x1).contains(&x) && (y0..y1).contains(&y)));
+    }
+    let y0 = TOP + 1 + PAD;
+    let r = (y - y0).div_euclid(ROW);
+    (y >= y0 && (r as usize) < s.hits.len()).then_some(r as usize)
 }
 
 // ---------------------------------------------------------------- drawing
 
-/// The shell's icon for a shortcut, taken from the system image list: SHGFI_ICON would stamp the
-/// shortcut arrow on it. Slow (~60 ms cold, it resolves the link), so only on the loader thread.
-unsafe fn shell_icon(p: &Path) -> HICON {
-    use windows::Win32::UI::Controls::{ImageList_GetIcon, HIMAGELIST, ILD_NORMAL};
-    let mut fi = SHFILEINFOW::default();
-    let list = SHGetFileInfoW(PCWSTR(wide(&p.to_string_lossy()).as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut fi), size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_LARGEICON);
-    if list == 0 { return HICON::default() }
-    ImageList_GetIcon(HIMAGELIST(list as isize), fi.iIcon, ILD_NORMAL)
-}
-
-/// Thread that turns shortcut paths into icons and pokes `win` as each one is ready.
-fn icon_loader(win: HWND) -> (mpsc::Sender<PathBuf>, mpsc::Receiver<(PathBuf, isize)>) {
-    let (ask, asked) = mpsc::channel::<PathBuf>();
-    let (give, got) = mpsc::channel();
-    let win = win.0 as isize;
-    std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        for p in asked {
-            let icon = shell_icon(&p).0 as isize;
-            if give.send((p, icon)).is_err() { return }
-            let _ = PostMessageW(Some(HWND(win as *mut c_void)), WM_ICON, WPARAM(0), LPARAM(0));
-        }
-    });
-    (ask, got)
-}
-
-/// The icon for a row if it is loaded; otherwise ask the loader for it once. Store apps' icons
-/// come ready-made from the cache.
-// ponytail: icons are never freed (one per app ever shown); clear the cache on close if that grows.
-fn icon_for(s: &mut Search, t: &Target) -> Option<HICON> {
-    let p = match t { Target::Link(p) => p, Target::Store(id) => return apps::icon(id) };
-    match s.icons.get(p) {
-        Some(icon) => *icon,
-        None => {
-            s.icons.insert(p.to_path_buf(), None);
-            let _ = s.ask.send(p.to_path_buf());
-            None
-        }
+/// Draw an app's icon, `size` square.
+unsafe fn icon(k: &mut Canvas, s: &mut Search, app: usize, x: i32, y: i32, size: i32) {
+    let id = match &s.apps[app].1 { Target::Link(p) => p.to_string_lossy().into_owned(), Target::Store(id) => id.clone() };
+    match s.icons.entry((id, size)).or_insert_with_key(|(id, size)| apps::image(id, *size)) {
+        Some(img) => k.image(x, y, size, img),
+        None => k.pill(x + 2, x + size - 2, y + 2, y + size - 2, 6.0, 0x2e2e2e), // just installed: cached in a moment
     }
 }
 
@@ -169,16 +254,45 @@ fn folder(t: &Target) -> String {
     }
 }
 
-fn height(rows: usize) -> i32 { if rows == 0 { TOP } else { TOP + 1 + 2 * PAD + ROW * rows as i32 } }
+/// An app's name under its icon: centred, on up to two lines.
+unsafe fn tile_name(dc: HDC, x0: i32, x1: i32, y: i32, name: &str) {
+    SelectObject(dc, font(F_TILE).into());
+    SetTextColor(dc, cref(FG));
+    let mut rc = RECT { left: px(x0), top: px(y), right: px(x1), bottom: px(y + 32) };
+    DrawTextW(dc, &mut name.encode_utf16().collect::<Vec<u16>>(), &mut rc, DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
 
-fn row_at(s: &Search, y: i32) -> Option<usize> {
-    let y0 = TOP + 1 + PAD;
-    let r = (y - y0).div_euclid(ROW);
-    (y >= y0 && (r as usize) < s.hits.len()).then_some(r as usize)
+/// The launcher with nothing typed: recent apps, then all of them.
+unsafe fn paint_home(k: &mut Canvas, s: &mut Search) {
+    let top = list_top(s.recent);
+    if s.recent > 0 {
+        label(k.dc, F_TEXT, 18, TOP + 1 + 21, "Recent", MUTED, false);
+        k.line(18, W - 18, top - HEAD - 1, 0x2e2e2e);
+    }
+    label(k.dc, F_TEXT, 18, top - 15, "All apps", MUTED, false);
+    for i in 0..s.hits.len() {
+        let Some((x0, x1, y0, y1)) = cell(i, s.recent, s.scroll) else { continue };
+        if i == s.sel { k.pill(x0, x1, y0, y1, 8.0, POPUP_HOVER) }
+        let app = s.hits[i];
+        if i < s.recent {
+            icon(k, s, app, (x0 + x1) / 2 - 20, y0 + 10, 40);
+            tile_name(k.dc, x0 + 4, x1 - 4, y0 + 58, &s.apps[app].0);
+        } else {
+            icon(k, s, app, x0 + 10, y0 + 8, 24);
+            cc::label_fit(k.dc, F_LIST, x0 + 46, x1 - 8, y0 + LINE / 2, &s.apps[app].0, FG);
+        }
+    }
+    // ponytail: shows the position only; drag it if the wheel and typing turn out not to be enough
+    let (rows, view) = (list_rows(s) as i32, LINES as i32);
+    if rows > view {
+        let (h, len) = (view * LINE, (view * LINE * view / rows).max(24));
+        let y = top + (h - len) * s.scroll as i32 / (rows - view);
+        k.pill(W - 5, W - 2, y, y + len, 1.5, 0x4a4a4a);
+    }
 }
 
 unsafe fn paint(s: &mut Search) {
-    let h = height(s.hits.len());
+    let h = height(s);
     let Some(mut k) = Canvas::new(px(W), px(h)) else { return };
     let dc = k.dc;
     k.boxed(0, W, 0, h, RADIUS, POPUP_EDGE, POPUP_BG);
@@ -197,15 +311,17 @@ unsafe fn paint(s: &mut Search) {
     else { cc::label_fit(dc, F_SEARCH, x0, right, cy, shown, FG) }
     k.pill(x0 + tw + 1, x0 + tw + 3, cy - 12, cy + 12, 1.0, cfg().accent());
 
-    // results: icon, name over folder; the selected row gets a pill
-    if !s.hits.is_empty() {
+    if home(s) {
+        k.line(0, W, TOP, POPUP_EDGE);
+        paint_home(&mut k, s);
+    } else if !s.hits.is_empty() {
+        // results: icon, name over folder; the selected row gets a pill
         k.line(0, W, TOP, POPUP_EDGE);
         for (r, i) in s.hits.clone().into_iter().enumerate() {
             let y = TOP + 1 + PAD + r as i32 * ROW;
             if r == s.sel { k.pill(PAD, W - PAD, y, y + ROW, 8.0, POPUP_HOVER) }
             let target = s.apps[i].1.clone();
-            // the shell's large icons and the Store apps cache both come at px(32): sharp at any scale
-            if let Some(icon) = icon_for(s, &target) { k.draw_icon(PAD + 10, y + 6, icon, 32) }
+            icon(&mut k, s, i, PAD + 10, y + 6, 32);
             cc::label_fit(dc, F_TEXT13, PAD + 54, W - PAD - 12, y + 15, &s.apps[i].0, FG);
             cc::label_fit(dc, F_TEXT11, PAD + 54, W - PAD - 12, y + 31, &folder(&target), MUTED);
         }
@@ -225,8 +341,7 @@ unsafe fn launch(s: &mut Search) {
         Target::Link(p) => shell(&p.to_string_lossy()),
         Target::Store(id) => shell(&format!("shell:AppsFolder\\{id}")),
     }
-    s.recent.insert(s.apps[i].0.to_lowercase(), now());
-    let _ = std::fs::write(recent_file(), serde_json::to_string(&s.recent).unwrap_or_default());
+    recent(|r| { r.touch(&s.apps[i].0); r.save() });
     hide(s); // after launching: hiding first hands the foreground to whatever was behind us
 }
 
@@ -246,6 +361,20 @@ unsafe fn clipboard() -> Option<String> {
     text.map(|t| t.lines().next().unwrap_or("").to_string())
 }
 
+static WHEEL: AtomicIsize = AtomicIsize::new(0); // wheel movement not yet scrolled, 60 to a row
+
+/// Scroll the list of all apps by `rows`; what ends up under the mouse is selected.
+fn scroll(rows: i32) {
+    search(|s| {
+        let to = (s.scroll as i32 + rows).clamp(0, max_scroll(s) as i32) as usize;
+        if !home(s) || to == s.scroll { return }
+        s.scroll = to;
+        let first = s.recent + to * COLS;
+        s.sel = item_at(s, s.mouse.0, s.mouse.1).unwrap_or(s.sel.clamp(first, (first + LINES * COLS - 1).min(s.hits.len() - 1)));
+        unsafe { paint(s) }
+    });
+}
+
 // ponytail: plain WM_CHAR typing, no IME composition window (CJK input methods won't work).
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = lg_xy(lp); // the mouse in the window, logical
@@ -260,6 +389,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             match VIRTUAL_KEY(wp.0 as u16) {
                 VK_ESCAPE => { search(|s| hide(s)); }
                 VK_RETURN => { search(|s| launch(s)); }
+                k @ (VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) if search(|s| home(s)) == Some(true) => {
+                    search(|s| { s.sel = step(k, s.sel, s.recent, s.hits.len()); reveal(s); paint(s) });
+                }
+                k @ (VK_PRIOR | VK_NEXT) => scroll(if k == VK_NEXT { LINES as i32 } else { -(LINES as i32) }),
                 VK_UP => { search(|s| { s.sel = s.sel.saturating_sub(1); paint(s) }); }
                 VK_DOWN => { search(|s| { s.sel = (s.sel + 1).min(s.hits.len().saturating_sub(1)); paint(s) }); }
                 VK_BACK if ctrl => edit(&|q| { let n = q.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len(); q.truncate(n) }),
@@ -274,23 +407,24 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             search(|s| {
                 if s.mouse == (x, y) { return }
                 s.mouse = (x, y);
-                if let Some(r) = row_at(s, y).filter(|&r| r != s.sel) {
+                if let Some(r) = item_at(s, x, y).filter(|&r| r != s.sel) {
                     s.sel = r;
                     paint(s);
                 }
             });
         }
         WM_LBUTTONUP => {
-            search(|s| if let Some(r) = row_at(s, y) {
+            search(|s| if let Some(r) = item_at(s, x, y) {
                 s.sel = r;
                 launch(s);
             });
         }
-        WM_ICON => {
-            search(|s| {
-                while let Ok((p, icon)) = s.got.try_recv() { s.icons.insert(p, Some(HICON(icon as *mut c_void))); }
-                if IsWindowVisible(s.win).as_bool() { paint(s) }
-            });
+        WM_MOUSEWHEEL => {
+            // ponytail: whole rows per notch; a touchpad's finer steps are added up in WHEEL
+            let turned = WHEEL.fetch_add((wp.0 >> 16) as i16 as isize, Relaxed) + (wp.0 >> 16) as i16 as isize;
+            let rows = turned / 60;
+            WHEEL.fetch_sub(rows * 60, Relaxed);
+            if rows != 0 { scroll(-rows as i32) }
         }
         WM_ACTIVATE if wp.0 & 0xffff == 0 => { let _ = ShowWindow(h, SW_HIDE); }
         _ => return DefWindowProcW(h, msg, wp, lp),
@@ -305,9 +439,8 @@ pub(crate) unsafe fn toggle() {
         let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("rbar-search"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..zeroed() };
         RegisterClassW(&class);
         let Ok(win) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("rbar-search"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None) else { return };
-        let (ask, got) = icon_loader(win);
         SEARCH.with(|s| *s.borrow_mut() = Some(Search {
-            win, x: 0, y: 0, apps: Vec::new(), query: String::new(), hits: Vec::new(), sel: 0, mouse: (0, 0), icons: HashMap::new(), ask, got, recent: load_recent(),
+            win, x: 0, y: 0, apps: Vec::new(), query: String::new(), hits: Vec::new(), recent: 0, scroll: 0, sel: 0, mouse: (0, 0), icons: HashMap::new(),
         }));
     }
     search(|s| {
@@ -320,7 +453,9 @@ pub(crate) unsafe fn toggle() {
         (s.x, s.y) = ((m.left + m.right - px(W)) / 2, m.top + (m.bottom - m.top) * 22 / 100);
         s.mouse = (lg(p.x - s.x), lg(p.y - s.y));
         s.apps = all_apps();
-        apps::refresh(Duration::from_secs(600)); // a Store app installed since: back with WM_APPS
+        // apps installed since come back with WM_APPS; look right away if there's a shortcut we don't know
+        let known = recent(|r| s.apps.iter().all(|(_, t)| !matches!(t, Target::Link(p) if !r.links.iter().any(|l| l.path == *p))));
+        apps::refresh(Duration::from_secs(if known { 600 } else { 10 }));
         s.query.clear();
         refilter(s);
         paint(s);
@@ -329,16 +464,21 @@ pub(crate) unsafe fn toggle() {
     });
 }
 
-/// The Store apps cache was rewritten: if the search is open, re-read it and keep the selection.
+/// The apps cache was rewritten: re-read it, and if the launcher is open keep the selection.
 pub(crate) fn apps_changed() {
+    recent(|r| (r.links, r.store) = (apps::load_links(), apps::load()));
     search(|s| unsafe {
+        s.icons.clear(); // read again as they are drawn
         if !IsWindowVisible(s.win).as_bool() { return }
         let apps = all_apps();
-        if apps == s.apps { return }
-        let picked = s.hits.get(s.sel).map(|&i| s.apps[i].0.clone());
-        s.apps = apps;
-        refilter(s);
-        if let Some(r) = picked.and_then(|n| s.hits.iter().position(|&i| s.apps[i].0 == n)) { s.sel = r }
+        if apps != s.apps {
+            let (sel, scroll) = (s.sel, s.scroll);
+            let picked = s.hits.get(sel).map(|&i| s.apps[i].0.clone());
+            s.apps = apps;
+            refilter(s);
+            if home(s) { (s.sel, s.scroll) = (sel.min(s.hits.len().saturating_sub(1)), scroll.min(max_scroll(s))) }
+            else if let Some(r) = picked.and_then(|n| s.hits.iter().position(|&i| s.apps[i].0 == n)) { s.sel = r }
+        }
         paint(s);
     });
 }
@@ -378,5 +518,33 @@ mod tests {
         assert!(rank(1, 1_000, 7) > rank(2, 0, 18)); // a mid-word match stays below, however recent
         assert!(rank(4, 0, 19) < rank(3, 0, 18)); // never launched: match quality as before
         assert!(rank(4, 0, 9) < rank(4, 0, 19)); // then the shorter name
+    }
+
+    #[test]
+    fn latest_first() {
+        let apps: Vec<_> = ["Brave", "Code", "Steam"].map(|n| (n.to_string(), Target::Store(n.into()))).into();
+        let used = [("steam", 5), ("brave", 9), ("gone", 7)].map(|(n, t)| (n.to_string(), t)).into();
+        assert_eq!(latest(&apps, &used), [0, 2]); // uninstalled and never used apps are left out
+        let mut r = Recent { used, saved: 0, front: String::new(), links: vec![], store: vec![] };
+        r.used.insert("steam".into(), i64::MAX - 5); // a clock that was ahead
+        r.touch("Code");
+        assert_eq!(latest(&apps, &r.used), [1, 2, 0]);
+    }
+
+    #[test]
+    fn arrows_and_cells_agree() {
+        for (recent, n) in [(0, 40), (3, 43), (8, 48), (8, 8), (8, 9)] {
+            for i in 0..n {
+                let at = |i: usize| cell(i, recent, (i.max(recent) - recent) / COLS).unwrap();
+                for k in [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN] { assert!(step(k, i, recent, n) < n) }
+                let (up, down) = (step(VK_UP, i, recent, n), step(VK_DOWN, i, recent, n));
+                assert!(up <= i && down >= i);
+                // up or down lands on a neighbour that overlaps sideways (or the last one, in a short row)
+                for j in [up, down] { assert!(j == n - 1 || j + 1 == recent || (at(i).0 < at(j).1 && at(j).0 < at(i).1), "{recent}/{n}: {i} -> {j}") }
+            }
+        }
+        assert_eq!(cell(8, 8, 1), None); // scrolled out above
+        assert_eq!(cell(8 + LINES * COLS, 8, 0), None); // and below
+        assert_eq!(cell(7, 8, 5).unwrap().1, W - PAD); // recent apps stay put and fill the row
     }
 }

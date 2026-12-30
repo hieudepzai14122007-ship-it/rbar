@@ -39,7 +39,7 @@ Windows and reads other apps' windows (for the taskbar). To check it yourself, b
 
 | Plugin | On the bar | Click |
 |---|---|---|
-| Launcher | Search icon | Spotlight-style app search (also <kbd>Alt</kbd>+<kbd>Space</kbd>); middle click opens Windows search |
+| Launcher | Search icon | The apps you used last, every app by name, and search as you type (also <kbd>Alt</kbd>+<kbd>Space</kbd>); middle click opens Windows search |
 | Workspaces | One dot per [komorebi](https://github.com/LGUG2Z/komorebi) workspace, or per Windows virtual desktop when komorebi isn't running | Switch to it; wheel moves to the previous / next one |
 | Taskbar | One icon per running app | Activate, cycle its windows, or minimise |
 | Sys stats | CPU, RAM, network speed | |
@@ -153,9 +153,13 @@ for a while. To ship a version, set `version` in `Cargo.toml`, then push a match
   stretched by Windows too (the bar itself is always on the primary screen).
 - The folder and file pickers in settings run as a short-lived `rbar --pick` process, so the
   shell's dialog libraries never load into the bar itself.
-- Store apps reach the launcher and the taskbar through a cache in `%LOCALAPPDATA%\rbar\apps\`
-  (names and icons), which a short-lived `rbar --apps` process rebuilds from `shell:AppsFolder`
-  at startup and when the search opens with a cache over 10 minutes old.
+- App names and icons come from a cache in `%LOCALAPPDATA%\rbar\apps\`, which a short-lived
+  `rbar --apps` process rebuilds from the Start Menu and `shell:AppsFolder` at startup and when the
+  launcher opens with a cache over 10 minutes old. The very first build takes up to half a minute;
+  until then the launcher shows plain squares for icons.
+- For its Recent row the launcher notes which app comes to the front, however it was opened, in
+  `%LOCALAPPDATA%\rbar-recent.json`: app names and times only, and only on this PC. Delete the file
+  while rbar is closed to clear it. Programs without a Start Menu entry don't show up.
 
 ## License
 

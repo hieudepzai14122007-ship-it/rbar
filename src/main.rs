@@ -81,7 +81,9 @@ const F_ICON14: usize = 4;
 const F_TEXT13: usize = 5;
 const F_TEXT11: usize = 6;
 const F_SEARCH: usize = 7;
-static FONTS: std::sync::OnceLock<[usize; 8]> = std::sync::OnceLock::new();
+const F_TILE: usize = 8;
+const F_LIST: usize = 9;
+static FONTS: std::sync::OnceLock<[usize; 10]> = std::sync::OnceLock::new();
 fn font(i: usize) -> HFONT { HFONT(FONTS.get().map_or(0, |f| f[i]) as *mut c_void) }
 
 const WM_APPBAR: u32 = WM_APP + 1;
@@ -917,11 +919,30 @@ impl Canvas {
         let _ = DrawIconEx(self.dc, px(x), px(y), icon, px(size), px(size), 0, None, DI_NORMAL);
     }
 
+    /// Blend a square of premultiplied BGRA pixels, `px(size)` on a side, at (x, y) logical.
+    unsafe fn image(&mut self, x: i32, y: i32, size: i32, src: &[u8]) {
+        let _ = GdiFlush();
+        let (x, y, n) = (px(x), px(y), px(size));
+        if src.len() != (n * n * 4) as usize { return }
+        for (i, s) in src.chunks_exact(4).enumerate() {
+            let (dx, dy) = (x + i as i32 % n, y + i as i32 / n);
+            if s[3] == 0 || dx < 0 || dy < 0 || dx >= self.w || dy >= self.h { continue }
+            let p = &mut self.px[(dy * self.w + dx) as usize];
+            let ch = |k: usize| (s[k] as u32 + (*p >> (8 * k) & 0xff) * (255 - s[3] as u32) / 255).min(255) << (8 * k);
+            *p = ch(2) | ch(1) | ch(0);
+        }
+    }
+
     /// `pill` in physical pixels.
     unsafe fn fill(&mut self, x0: i32, x1: i32, y0: i32, y1: i32, r: f32, rgb: u32) {
         let _ = GdiFlush(); // GDI batches; keep its drawing ordered with ours
+        let c = r.ceil() as i32; // only the corners need the coverage worked out
         for y in y0.max(0)..y1.min(self.h) {
             for x in x0.max(0)..x1.min(self.w) {
+                if (y >= y0 + c && y < y1 - c) || (x >= x0 + c && x < x1 - c) {
+                    self.px[(y * self.w + x) as usize] = rgb;
+                    continue;
+                }
                 let a = rounded(x, y, x0, x1, y0, y1, r);
                 let p = &mut self.px[(y * self.w + x) as usize];
                 let ch = |shift: u32| {
@@ -938,9 +959,11 @@ impl Canvas {
     unsafe fn clip_round(&mut self, r: f32) {
         let r = r * scale();
         let _ = GdiFlush();
+        let c = r.ceil() as i32;
         for y in 0..self.h {
             for x in 0..self.w {
-                let a = (rounded(x, y, 0, self.w, 0, self.h, r) * 255.0) as u32;
+                let inside = (y >= c && y < self.h - c) || (x >= c && x < self.w - c);
+                let a = if inside { 255 } else { (rounded(x, y, 0, self.w, 0, self.h, r) * 255.0) as u32 };
                 let p = &mut self.px[(y * self.w + x) as usize];
                 *p = *p & 0xff_ffff | a << 24;
             }
@@ -1599,10 +1622,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // created / destroyed / activated / keyboard layout / replaced (title-change spam is ignored)
         _ if msg == SHELLHOOK.load(Relaxed) && matches!(wp.0 & 0x7fff, 1 | 2 | 4 | 8 | 13) => {
-            with(|st| {
+            let front = with(|st| {
                 refresh_tasks(st);
                 paint(st);
+                let task = st.tasks.iter().find(|t| t.wins.contains(&st.fg))?;
+                // Explorer also owns the Run box, file operations and so on: only its folder windows are File Explorer
+                let mut class = [0u16; 16];
+                let n = GetClassNameW(st.fg, &mut class) as usize;
+                (!task.key.to_lowercase().ends_with(r"\explorer.exe") || String::from_utf16_lossy(&class[..n]) == "CabinetWClass").then(|| task.key.clone())
             });
+            if let Some(key) = front.flatten() { search::used(&key) }
         }
         _ => return DefWindowProcW(h, msg, wp, lp),
     }
@@ -1650,6 +1679,8 @@ fn main() {
             font(w!("Segoe UI Variable Text"), 13, 600),
             font(w!("Segoe UI Variable Text"), 11, 600),
             font(w!("Segoe UI Variable Display"), 20, 400),
+            font(w!("Segoe UI Variable Text"), 12, 400),
+            font(w!("Segoe UI Variable Text"), 13, 400),
         ];
         let _ = FONTS.set(fonts.map(|f| f.0 as usize));
         dark_menus();
@@ -1816,6 +1847,16 @@ mod tests {
             }
             // the islands' round bottom corners end exactly on the bar's bottom edge, no seam under them
             if [1.25, 1.5, 1.75, 2.0].contains(&s) { assert_eq!(px_at(RAIL, s) as f32 + 2.0 * R * s, px_at(H, s) as f32) }
+        }
+    }
+
+    #[test]
+    fn only_corners_need_coverage() {
+        for (x0, x1, y0, y1, r) in [(3, 60, 2, 40, 14.0f32), (0, 9, 0, 9, 4.5), (5, 8, 1, 30, 1.5), (0, 50, 7, 8, 0.5)] {
+            let c = r.ceil() as i32;
+            for y in y0..y1 { for x in x0..x1 {
+                if (y >= y0 + c && y < y1 - c) || (x >= x0 + c && x < x1 - c) { assert_eq!(rounded(x, y, x0, x1, y0, y1, r), 1.0, "{x},{y} r{r}") }
+            } }
         }
     }
 

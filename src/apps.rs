@@ -1,7 +1,7 @@
-//! Store (packaged) apps, which have no Start Menu shortcut: a short-lived `rbar --apps` lists
-//! shell:AppsFolder and caches names and 32 px icons (scaled with the display) in
-//! %LOCALAPPDATA%\rbar\apps\, so the shell's folder and imaging machinery never loads into the
-//! bar. The bar only reads that cache.
+//! Apps' names and icons. A short-lived `rbar --apps` lists the Store (packaged) apps, which have no
+//! Start Menu shortcut, from shell:AppsFolder, looks up what each shortcut runs, and caches all of it
+//! with 40 px icons (scaled with the display) in %LOCALAPPDATA%\rbar\apps\, so the shell's folder and
+//! imaging machinery never loads into the bar. The bar only reads that cache.
 
 use super::*;
 use serde::Serialize;
@@ -9,7 +9,7 @@ use std::{collections::{HashMap, HashSet}, path::PathBuf};
 use windows::Win32::{Foundation::PROPERTYKEY, System::Com::StructuredStorage::{PropVariantClear, PropVariantToBSTR}, UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow}};
 
 pub(crate) const WM_APPS: u32 = WM_APP + 8; // posted to the bar when `rbar --apps` has rewritten the cache
-const SIZE_PX: i32 = 32; // logical: the cache holds px(SIZE_PX) square icons, sharp in the search at any scale
+const SIZE_PX: i32 = 40; // logical: the cache holds px(SIZE_PX) square icons, the largest the launcher draws
 // System.AppUserModel.ID (propkey.h), here rather than pulling in the EnhancedStorage bindings for one key
 const PKEY_APP_ID: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5 };
 
@@ -17,8 +17,13 @@ const PKEY_APP_ID: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9f4c2855
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub(crate) struct App { pub name: String, pub aumid: String, pub icon: String }
 
+/// What a Start Menu shortcut runs: its exe (empty for anything else) and whether it passes arguments.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub(crate) struct Link { pub name: String, pub path: PathBuf, pub exe: String, pub args: bool }
+
 fn dir() -> PathBuf { PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join(r"rbar\apps") }
 fn index() -> PathBuf { dir().join("apps.json") }
+fn links_index() -> PathBuf { dir().join("links.json") }
 
 /// An item's parsing name inside shell:AppsFolder is a packaged app's AppUserModelID ("Family_hash!App");
 /// desktop apps there are paths (found through their .lnk anyway) or AUMIDs without the '!'.
@@ -26,9 +31,9 @@ fn is_aumid(s: &str) -> bool {
     s.split_once('!').is_some_and(|(pkg, app)| !pkg.is_empty() && !app.is_empty()) && !s.contains(['\\', '/'])
 }
 
-/// Icon file name for an AUMID: FNV-1a of it lowercased, stable across runs and Rust versions.
-fn icon_file(aumid: &str) -> String {
-    let h = aumid.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+/// Icon file name for an AUMID or a shortcut's path: FNV-1a of it lowercased, stable across runs and Rust versions.
+fn icon_file(id: &str) -> String {
+    let h = id.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     format!("{h:016x}.bgra")
 }
 
@@ -37,6 +42,31 @@ fn from_json(s: &str) -> Vec<App> { serde_json::from_str(s).unwrap_or_default() 
 
 /// The cached index; empty until the first `rbar --apps` has finished.
 pub(crate) fn load() -> Vec<App> { std::fs::read_to_string(index()).map(|s| from_json(&s)).unwrap_or_default() }
+
+pub(crate) fn load_links() -> Vec<Link> {
+    std::fs::read_to_string(links_index()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// The Start Menu name of the app behind a taskbar key (task_key in main.rs), if it has one.
+pub(crate) fn name_of(key: &str, links: &[Link], store: &[App]) -> Option<String> {
+    let key = key.to_lowercase();
+    let store_app = |id: &str| store.iter().find(|a| a.aumid.to_lowercase().starts_with(id)).map(|a| a.name.clone());
+    if let Some(id) = key.strip_prefix("app:") { return store_app(id) }
+    // packaged desktop apps run from ...\WindowsApps\Name_version_arch__hash\ and are "Name_hash!App"
+    if let Some(pkg) = key.split_once(r"\windowsapps\").and_then(|(_, p)| p.split('\\').next()) {
+        let (name, hash) = (pkg.split('_').next()?, pkg.rsplit('_').next()?);
+        return store_app(&format!("{name}_{hash}!"));
+    }
+    let file = key.rsplit('\\').next()?;
+    if file == "explorer.exe" { return Some("File Explorer".into()) } // its shortcut names no exe
+    // a shortcut with arguments may be one of many uses of a shared exe (cmd.exe), so only a sole one counts
+    let same: Vec<&Link> = links.iter().filter(|l| l.exe.to_lowercase() == key).collect();
+    if let Some(l) = same.iter().filter(|l| !l.args || same.len() == 1).min_by_key(|l| l.name.len()) { return Some(l.name.clone()) }
+    // apps whose shortcut runs a launcher (Discord, Zalo): go by the name
+    let plain = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let stem = plain(file.strip_suffix(".exe")?);
+    links.iter().find(|l| !stem.is_empty() && plain(&l.name) == stem).map(|l| l.name.clone())
+}
 
 /// Write via a temp file and a rename, so the bar never reads half a file.
 fn write_atomic(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -84,6 +114,32 @@ fn side(len: usize) -> Option<i32> {
     (n > 0 && n as usize * n as usize * 4 == len).then_some(n)
 }
 
+/// A square `n` px image scaled to `m` px, each new pixel the average of the area it covers.
+fn resize(src: &[u8], n: i32, m: i32) -> Vec<u8> {
+    if n == m { return src.to_vec() }
+    let k = n as f32 / m as f32;
+    // the source pixels under new pixel i, with how much of each
+    let spans: Vec<Vec<(usize, f32)>> = (0..m).map(|i| {
+        let (a, b) = (i as f32 * k, (i + 1) as f32 * k);
+        (a as i32..(b.ceil() as i32).min(n)).map(|s| (s as usize, (b.min(s as f32 + 1.0) - a.max(s as f32)).max(0.0) / k)).collect()
+    }).collect();
+    let mut out = Vec::with_capacity((m * m * 4) as usize);
+    for ys in &spans {
+        for xs in &spans {
+            let mut sum = [0f32; 4];
+            for &(y, wy) in ys { for &(x, wx) in xs { for (c, s) in sum.iter_mut().enumerate() { *s += src[(y * n as usize + x) * 4 + c] as f32 * wx * wy } } }
+            out.extend(sum.map(|s| (s + 0.5) as u8));
+        }
+    }
+    out
+}
+
+/// The cached icon of an app (its AUMID or its shortcut's path) as px(size) square premultiplied pixels.
+pub(crate) fn image(id: &str, size: i32) -> Option<Vec<u8>> {
+    let src = std::fs::read(dir().join(icon_file(id))).ok()?;
+    Some(resize(&src, side(src.len())?, px(size)))
+}
+
 /// The premultiplied BGRA pixels of an `n` x `n` bitmap, which is deleted.
 unsafe fn bitmap_pixels(bmp: HBITMAP, n: i32) -> Option<Vec<u8>> {
     let mut bm = BITMAP::default();
@@ -118,14 +174,13 @@ unsafe fn make_icon(px: &[u8]) -> Option<HICON> {
 
 thread_local!(static ICONS: RefCell<HashMap<String, HICON>> = RefCell::new(HashMap::new()));
 
-/// The cached icon of a packaged app, as an HICON owned here: one per AUMID for the life of the bar,
-/// shared by the search and the taskbar. None while it isn't cached (asked again next time).
+/// The cached icon of a packaged app at the taskbar's size, as an HICON owned here: one per AUMID for
+/// the life of the bar. None while it isn't cached (asked again next time).
 // ponytail: an app update that changes its icon shows the old one until rbar restarts.
 pub(crate) fn icon(aumid: &str) -> Option<HICON> {
     let key = aumid.to_lowercase();
     if let Some(i) = ICONS.with(|m| m.try_borrow().ok().and_then(|m| m.get(&key).copied())) { return Some(i) }
-    let px = std::fs::read(dir().join(icon_file(aumid))).ok()?;
-    let icon = unsafe { make_icon(&px)? };
+    let icon = unsafe { make_icon(&image(aumid, 16)?)? };
     ICONS.with(|m| m.try_borrow_mut().ok().map(|mut m| m.insert(key, icon)));
     Some(icon)
 }
@@ -173,7 +228,45 @@ unsafe fn display(item: &IShellItem, kind: SIGDN) -> Option<String> {
     s.filter(|s| !s.is_empty())
 }
 
-/// `rbar --apps`: list the packaged apps in shell:AppsFolder and rewrite the cache.
+/// Cache `item`'s icon under `file`; false if it has none.
+unsafe fn cache_icon(item: &IShellItem, file: &str) -> bool {
+    let (n, p) = (px(SIZE_PX), dir().join(file));
+    let px = item.cast::<IShellItemImageFactory>().ok()
+        .and_then(|f| f.GetImage(SIZE { cx: n, cy: n }, SIIGBF_ICONONLY).ok())
+        .and_then(|b| bitmap_pixels(b, n));
+    // most icons are unchanged since last time: leave those files alone
+    px.is_some_and(|px| std::fs::read(&p).ok().as_deref() == Some(&px[..]) || write_atomic(&p, &px).is_ok())
+}
+
+/// The exe a shortcut runs, and whether it passes arguments.
+unsafe fn resolve(lnk: &std::path::Path) -> Option<(String, bool)> {
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    link.cast::<IPersistFile>().ok()?.Load(PCWSTR(wide(&lnk.to_string_lossy()).as_ptr()), STGM_READ).ok()?;
+    let (mut exe, mut args) = ([0u16; 1024], [0u16; 1024]);
+    link.GetPath(&mut exe, std::ptr::null_mut(), 0).ok()?;
+    let _ = link.GetArguments(&mut args);
+    let exe = String::from_utf16_lossy(&exe[..exe.iter().position(|&c| c == 0)?]);
+    exe.to_lowercase().ends_with(".exe").then_some((exe, args[0] != 0))
+}
+
+/// Look up every Start Menu shortcut, caching the icons that are new or older than what they show.
+unsafe fn cache_links() -> Vec<Link> {
+    let time = |p: &std::path::Path| p.metadata().and_then(|m| m.modified()).ok();
+    let full = (px(SIZE_PX) * px(SIZE_PX) * 4) as u64;
+    search::scan().into_iter().map(|(name, path)| {
+        let (exe, args) = resolve(&path).unwrap_or_default();
+        let id = path.to_string_lossy().into_owned();
+        let icon = dir().join(icon_file(&id));
+        let fresh = icon.metadata().is_ok_and(|m| m.len() == full)
+            && time(&icon) > time(&path) && time(&icon) > time(std::path::Path::new(&exe));
+        if !fresh {
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(&id).as_ptr()), None) { cache_icon(&item, &icon_file(&id)); }
+        }
+        Link { name, path, exe, args }
+    }).collect()
+}
+
+/// `rbar --apps`: list the packaged apps in shell:AppsFolder and the shortcuts, and rewrite the cache.
 pub(crate) unsafe fn main() {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     let dir = dir();
@@ -189,21 +282,18 @@ pub(crate) unsafe fn main() {
         let (Some(name), Some(aumid)) = (display(&item, SIGDN_NORMALDISPLAY), display(&item, SIGDN_PARENTRELATIVEPARSING)) else { continue };
         if !is_aumid(&aumid) || !seen.insert(aumid.to_lowercase()) { continue }
         let file = icon_file(&aumid);
-        let n = px(SIZE_PX);
-        let px = item.cast::<IShellItemImageFactory>().ok()
-            .and_then(|f| f.GetImage(SIZE { cx: n, cy: n }, SIIGBF_ICONONLY).ok())
-            .and_then(|b| bitmap_pixels(b, n));
-        let p = dir.join(&file);
-        // most icons are unchanged since last time: leave those files alone
-        let ok = px.is_some_and(|px| std::fs::read(&p).ok().as_deref() == Some(&px[..]) || write_atomic(&p, &px).is_ok());
+        let ok = cache_icon(&item, &file);
         apps.push(App { name, aumid, icon: if ok { file } else { String::new() } });
     }
+    let links = cache_links();
+    if write_atomic(&links_index(), serde_json::to_string(&links).unwrap_or_default().as_bytes()).is_err() { return }
     if write_atomic(&index(), to_json(&apps).as_bytes()).is_err() { return }
     // drop the icons of apps since uninstalled
-    let keep: HashSet<&str> = apps.iter().map(|a| a.icon.as_str()).collect();
+    let mut keep: HashSet<String> = links.iter().map(|l| icon_file(&l.path.to_string_lossy())).collect();
+    keep.extend(apps.into_iter().map(|a| a.icon));
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
-        if n.ends_with(".bgra") && !keep.contains(n.as_str()) { let _ = std::fs::remove_file(e.path()); }
+        if n.ends_with(".bgra") && !keep.contains(&n) { let _ = std::fs::remove_file(e.path()); }
     }
 }
 
@@ -246,6 +336,40 @@ mod tests {
     fn cached_icons_are_square() {
         assert_eq!([32 * 32 * 4, 40 * 40 * 4, 48 * 48 * 4, 56 * 56 * 4].map(side), [Some(32), Some(40), Some(48), Some(56)]);
         assert_eq!([0, 4 * 4 * 4 + 4, 32 * 32 * 4 - 1].map(side), [None, None, None]);
+    }
+
+    #[test]
+    fn windows_find_their_app() {
+        let link = |name: &str, exe: &str, args| Link { name: name.into(), path: PathBuf::new(), exe: exe.into(), args };
+        let links = [
+            link("Developer Prompt", r"C:\Windows\System32\cmd.exe", true),
+            link("Command Prompt", r"C:\Windows\system32\cmd.exe", false),
+            link("Visual Studio Code", r"C:\Code\Code.exe", false),
+            link("Zalo", r"C:\Zalo\Zalo.exe", false),
+            link("Discord", r"C:\Discord\Update.exe", true),
+            link("A", r"C:\host.exe", true),
+            link("B", r"C:\host.exe", true),
+        ];
+        let store = [App { name: "Claude".into(), aumid: "Claude_pzs8!Claude".into(), icon: String::new() }];
+        let name = |key: &str| name_of(key, &links, &store);
+        assert_eq!(name(r"c:\windows\system32\CMD.EXE").unwrap(), "Command Prompt");
+        assert_eq!(name(r"C:\Code\Code.exe").unwrap(), "Visual Studio Code");
+        assert_eq!(name(r"C:\Zalo\Zalo-26\Zalo.exe").unwrap(), "Zalo"); // versioned folder
+        assert_eq!(name(r"C:\Discord\app-1.0\Discord.exe").unwrap(), "Discord");
+        assert_eq!(name(r"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8\app\Claude.exe").unwrap(), "Claude");
+        assert_eq!(name("app:Claude_pzs8!Claude").unwrap(), "Claude");
+        assert_eq!(name(r"C:\Windows\explorer.exe").unwrap(), "File Explorer");
+        assert_eq!(name(r"C:\host.exe"), None); // two uses of one exe: can't tell which
+        assert_eq!(name("pid:12"), None);
+    }
+
+    #[test]
+    fn resizing_averages() {
+        let two = [[0u8; 4], [255; 4], [255; 4], [0; 4]].concat(); // 2 x 2 checkerboard
+        assert_eq!(resize(&two, 2, 1), vec![128; 4]);
+        assert_eq!(resize(&two, 2, 2), two);
+        assert_eq!(resize(&[9u8; 40 * 40 * 4], 40, 24), vec![9; 24 * 24 * 4]); // flat stays flat
+        assert_eq!(resize(&[255u8; 40 * 40 * 4], 40, 60), vec![255; 60 * 60 * 4]);
     }
 
     #[test]
