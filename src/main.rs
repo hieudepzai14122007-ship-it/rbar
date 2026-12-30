@@ -1617,6 +1617,12 @@ fn main() {
         if args.get(1).is_some_and(|a| a == "--pick") { return prefs::pick_main(args.get(2).map_or("file", |s| s.as_str())) }
         // `rbar --apps`: refresh the Store apps cache (apps.rs), likewise out of the bar's process
         if args.get(1).is_some_and(|a| a == "--apps") { return apps::main() }
+        // Started by a sign-in task we can be up before Explorer. Our tray window is a second
+        // "Shell_TrayWnd", so let Explorer make the real one first. Gives up after 30 s (no Explorer).
+        for _ in 0..600 {
+            if !GetShellWindow().is_invalid() && FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|h| !h.is_invalid()) { break }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         if let Ok(h) = FindWindowW(w!("rbar"), None).map_err(|_| ()).and_then(|h| if h.is_invalid() { Err(()) } else { Ok(h) }) {
             // already running: `rbar --settings` opens its settings window
             if args.get(1).is_some_and(|a| a == "--settings") {
