@@ -102,6 +102,7 @@ mod cc;
 mod media;
 mod net;
 mod prefs;
+mod radio;
 mod search;
 mod settings;
 mod vol;
@@ -832,17 +833,23 @@ unsafe fn signature(st: &St) -> String {
     s
 }
 
+/// DrawTextW, but nothing at all for no text: Windows reads the first character even at length 0.
+unsafe fn draw_text(dc: HDC, s: &str, mut rc: RECT, flags: DRAW_TEXT_FORMAT) {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    if !w.is_empty() { DrawTextW(dc, &mut w, &mut rc, flags | DT_NOPREFIX); }
+}
+
 /// Draw (or just measure) one run of text, vertically centred on the bar; returns its width.
 /// Logical pixels in and out: GDI measures physical ones, rounded up here so the text fits the room laid out for it.
 unsafe fn text(dc: HDC, font: HFONT, x: i32, s: &str, color: u32, draw: bool) -> i32 {
     SelectObject(dc, font.into());
-    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let w: Vec<u16> = s.encode_utf16().collect();
     let mut size = SIZE::default();
     let _ = GetTextExtentPoint32W(dc, &w, &mut size);
     if draw {
         SetTextColor(dc, cref(color));
-        let mut rc = RECT { left: px(x), top: 0, right: px(x) + size.cx, bottom: px(H - 1) };
-        DrawTextW(dc, &mut w, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_NOCLIP);
+        let rc = RECT { left: px(x), top: 0, right: px(x) + size.cx, bottom: px(H - 1) };
+        draw_text(dc, s, rc, DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
     }
     (size.cx as f32 / scale()).ceil() as i32
 }
@@ -851,14 +858,13 @@ unsafe fn text(dc: HDC, font: HFONT, x: i32, s: &str, color: u32, draw: bool) ->
 unsafe fn label(dc: HDC, f: usize, x: i32, cy: i32, s: &str, color: u32, centered: bool) {
     SelectObject(dc, font(f).into());
     SetTextColor(dc, cref(color));
-    let mut w: Vec<u16> = s.encode_utf16().collect();
     let (top, bottom) = (px(cy - 20), px(cy + 20));
-    let (mut rc, align) = if centered {
+    let (rc, align) = if centered {
         (RECT { left: px(x - 200), top, right: px(x + 200), bottom }, DT_CENTER)
     } else {
         (RECT { left: px(x), top, right: px(x + 400), bottom }, DT_LEFT)
     };
-    DrawTextW(dc, &mut w, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | align);
+    draw_text(dc, s, rc, DT_SINGLELINE | DT_VCENTER | align);
 }
 
 /// How much (0..=1) of pixel (x, y) the rounded rectangle x0..x1, y0..y1 covers.
@@ -1467,7 +1473,10 @@ unsafe fn act(st: &mut St, kind: Option<Kind>, btn: Btn) -> bool {
         (Some(Quota), Right) => {
             fetch_quota();
         }
-        (Some(Network), Left) => shell("ms-availablenetworks:"),
+        (Some(Network), Left) => {
+            let icon = st.items.iter().find(|i| i.kind == Network).map_or(st.w / 2, |i| px((i.x0 + i.x1) / 2));
+            radio::toggle_under(radio::Page::Wifi, st.x + icon, st.y + px(H + 6));
+        }
         (Some(Network), Middle) => st.net_alt = !st.net_alt,
         (Some(Battery), Left) => st.bat_alt = !st.bat_alt,
         (Some(Volume), Left) => {
@@ -1638,6 +1647,25 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     LRESULT(0)
 }
 
+unsafe fn init_fonts() {
+    let font = |face: PCWSTR, size: i32, weight: i32| {
+        CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face)
+    };
+    let fonts = [
+        font(w!("Segoe UI Variable Text"), 12, 600),
+        font(w!("Segoe Fluent Icons"), 16, 400),
+        font(w!("Segoe Fluent Icons"), 12, 400),
+        font(w!("JetBrainsMono NFP"), 18, 400),
+        font(w!("Segoe Fluent Icons"), 14, 400),
+        font(w!("Segoe UI Variable Text"), 13, 600),
+        font(w!("Segoe UI Variable Text"), 11, 600),
+        font(w!("Segoe UI Variable Display"), 20, 400),
+        font(w!("Segoe UI Variable Text"), 12, 400),
+        font(w!("Segoe UI Variable Text"), 13, 400),
+    ];
+    let _ = FONTS.set(fonts.map(|f| f.0 as usize));
+}
+
 fn main() {
     unsafe {
         init_scale(); // first, for every mode: `rbar --apps` caches its icons at the scaled size too
@@ -1667,22 +1695,7 @@ fn main() {
         RegisterClassW(&class);
         let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("rbar"), w!("rbar"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None) else { return };
 
-        let font = |face: PCWSTR, size: i32, weight: i32| {
-            CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face)
-        };
-        let fonts = [
-            font(w!("Segoe UI Variable Text"), 12, 600),
-            font(w!("Segoe Fluent Icons"), 16, 400),
-            font(w!("Segoe Fluent Icons"), 12, 400),
-            font(w!("JetBrainsMono NFP"), 18, 400),
-            font(w!("Segoe Fluent Icons"), 14, 400),
-            font(w!("Segoe UI Variable Text"), 13, 600),
-            font(w!("Segoe UI Variable Text"), 11, 600),
-            font(w!("Segoe UI Variable Display"), 20, 400),
-            font(w!("Segoe UI Variable Text"), 12, 400),
-            font(w!("Segoe UI Variable Text"), 13, 400),
-        ];
-        let _ = FONTS.set(fonts.map(|f| f.0 as usize));
+        init_fonts();
         dark_menus();
 
         let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: WM_APPBAR, ..zeroed() };
@@ -1857,6 +1870,16 @@ mod tests {
             for y in y0..y1 { for x in x0..x1 {
                 if (y >= y0 + c && y < y1 - c) || (x >= x0 + c && x < x1 - c) { assert_eq!(rounded(x, y, x0, x1, y0, y1, r), 1.0, "{x},{y} r{r}") }
             } }
+        }
+    }
+
+    #[test]
+    fn empty_text_draws_nothing() {
+        unsafe {
+            let k = Canvas::new(40, 40).unwrap();
+            label(k.dc, F_TEXT, 0, 20, "", FG, true);
+            cc::label_fit(k.dc, F_TEXT, 0, 40, 20, "", FG);
+            assert_eq!(text(k.dc, font(F_TEXT), 0, "", FG, true), 0);
         }
     }
 

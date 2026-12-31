@@ -25,6 +25,7 @@ const TRACK: u32 = 0x8f8f8f;
 const KNOB: u32 = 0x404040;
 const TRACK_X: (i32, i32) = (57, 273);
 const WM_BRIGHTNESS: u32 = WM_APP + 3;
+const WM_RADIOS: u32 = WM_APP + 10; // wparam: Wi-Fi on, lparam: Bluetooth on
 const MEDIA_H: i32 = 61; // media row: 1 px divider, 12 px padding, 36 px thumbnail, 12 px padding
 const MEDIA_BG: u32 = 0x060606; // YASB: black at 20% over the panel
 const MEDIA_TIMER: usize = 7;
@@ -193,7 +194,8 @@ unsafe fn refresh(c: &mut Cc) {
     c.mic = endpoint(eCapture);
     let mute = |v: &Option<IAudioEndpointVolume>| v.as_ref().and_then(|v| v.GetMute().ok()).is_some_and(|m| m.as_bool());
     let level = |v: &Option<IAudioEndpointVolume>| v.as_ref().and_then(|v| v.GetMasterVolumeLevelScalar().ok());
-    c.on = [dnd().unwrap_or(false), mute(&c.out), mute(&c.mic), false, false, dark(), cfg().has("stats")];
+    // the radios answer later, with WM_RADIOS
+    c.on = [dnd().unwrap_or(false), mute(&c.out), mute(&c.mic), c.on[3], c.on[4], dark(), cfg().has("stats")];
     c.level[0] = level(&c.out);
     c.level[1] = level(&c.mic);
     c.plan = active_plan().map_or("Unknown".into(), |g| plan_name(&g));
@@ -325,9 +327,8 @@ unsafe fn paint(c: &mut Cc) {
 pub(crate) unsafe fn label_fit(dc: HDC, f: usize, x: i32, right: i32, cy: i32, s: &str, color: u32) {
     SelectObject(dc, font(f).into());
     SetTextColor(dc, cref(color));
-    let mut w: Vec<u16> = s.encode_utf16().collect();
-    let mut rc = RECT { left: px(x), top: px(cy - 20), right: px(right), bottom: px(cy + 20) };
-    DrawTextW(dc, &mut w, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT | DT_END_ELLIPSIS);
+    let rc = RECT { left: px(x), top: px(cy - 20), right: px(right), bottom: px(cy + 20) };
+    draw_text(dc, s, rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 }
 
 unsafe fn hide(c: &Cc) { let _ = ShowWindow(c.win, SW_HIDE); }
@@ -366,8 +367,7 @@ unsafe fn click(c: &mut Cc, h: Hit) {
                     if let Some(ep) = ep { let _ = ep.SetMute(on, std::ptr::null()); }
                     if i == 1 { with(|st| { st.muted = on; super::paint(st) }); }
                 }
-                3 => { hide(c); shell("ms-actioncenter:controlcenter/bluetooth"); return }
-                4 => { hide(c); shell("ms-availablenetworks:"); return }
+                3 | 4 => { hide(c); radio::toggle(if i == 3 { radio::Page::Bluetooth } else { radio::Page::Wifi }, c.x + px(W), c.y, true); return }
                 5 => set_dark(on),
                 _ => set_stats(on),
             }
@@ -471,6 +471,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 if IsWindowVisible(c.win).as_bool() { paint(c) }
             });
         }
+        WM_RADIOS => {
+            cc(|c| {
+                (c.on[3], c.on[4]) = (lp.0 != 0, wp.0 != 0);
+                if IsWindowVisible(c.win).as_bool() { paint(c) }
+            });
+        }
         WM_ACTIVATE if wp.0 & 0xffff == 0 => { let _ = ShowWindow(h, SW_HIDE); }
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => { let _ = ShowWindow(h, SW_HIDE); }
         _ => return DefWindowProcW(h, msg, wp, lp),
@@ -497,6 +503,11 @@ pub(crate) unsafe fn toggle(right: i32, top: i32) {
         refresh(c);
         paint(c);
         read_brightness(c.win);
+        let win = c.win.0 as isize;
+        radio::job(move || {
+            let (wifi, bt) = radio::on();
+            let _ = PostMessageW(Some(HWND(win as *mut c_void)), WM_RADIOS, WPARAM(wifi as usize), LPARAM(bt as isize));
+        });
         media::send(media::Cmd::Refresh, c.win);
         SetTimer(Some(c.win), MEDIA_TIMER, 1000, None); // track and play state while open
         let _ = ShowWindow(c.win, SW_SHOW);

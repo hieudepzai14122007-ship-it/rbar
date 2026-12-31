@@ -48,11 +48,11 @@ Windows and reads other apps' windows (for the taskbar). To check it yourself, b
 | Tray | Arrow that opens the tray icons | The apps' own tray menus |
 | Wallpaper | Picture icon | Wallpaper gallery (also <kbd>Alt</kbd>+<kbd>E</kbd>); right click picks a random one |
 | Claude quota | 5-hour and 7-day usage pies | Shows reset times; right click refreshes |
-| Network | Wi-Fi with its signal bars, Ethernet, or offline; a warning icon when there's no internet. Optionally the network name | Windows' network list; middle click flips the name |
+| Network | Wi-Fi with its signal bars, Ethernet, or offline; a warning icon when there's no internet. Optionally the network name | Wi-Fi panel: join, leave, switch off; middle click flips the name |
 | Battery | Level and charging state | Shows time remaining |
 | Volume | Speaker icon | Volume panel with per-app sliders; right click mutes, wheel changes volume |
 | Clock | Time, optionally the date | Opens the notification center; middle click flips the date |
-| Control center | `...` | Quick toggles, volume / mic / brightness sliders, power plan, media controls |
+| Control center | `...` | Quick toggles, Wi-Fi and Bluetooth panels, volume / mic / brightness sliders, power plan, media controls |
 | Scripts | The first line a command of yours prints | Runs your click command, or the script again |
 
 ## Settings
@@ -147,6 +147,12 @@ for a while. To ship a version, set `version` in `Cargo.toml`, then push a match
   Without it the Network plugin still shows Wi-Fi, and shows "Wi-Fi" for the name. Windows counts
   that query as a location read (rbar may appear under recent location activity), so rbar asks at
   most every 30 seconds, and only every 10 minutes once Windows refuses.
+- The Wi-Fi panel needs the same access to list nearby networks. Without it, it shows the ones you
+  have saved. A password you type goes to Windows, which keeps it in the network's profile; rbar
+  stores nothing. Hidden networks and company sign-ins are left to Windows' settings.
+- The Bluetooth panel connects and disconnects headphones and speakers, and pairs new devices. Mice,
+  keyboards and controllers connect by themselves when you switch them on. To remove a device, use
+  *More Bluetooth settings*.
 - rbar draws itself at the display scaling of the primary screen as it was when rbar started, so
   it is sharp at 125%, 150% and so on. After changing the scaling, restart rbar (some Windows versions
   need a sign-out first); until then Windows stretches it and it looks blurry. Popups opened on another screen with a different scaling are

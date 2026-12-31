@@ -239,7 +239,7 @@ unsafe fn chip(k: &mut Canvas, id: &str, x: i32, y: i32, w: i32, look: u8, accen
     label(dc, F_TEXT, x + 11 + measure(dc, F_ICON14, &g) + 7, y + CHIP_H / 2, &name, tc, false);
 }
 
-unsafe fn toggle(k: &mut Canvas, x: i32, cy: i32, on: bool) {
+pub(crate) unsafe fn toggle(k: &mut Canvas, x: i32, cy: i32, on: bool) {
     if on {
         k.pill(x, x + 40, cy - 10, cy + 10, 10.0, ON);
         k.pill(x + 24, x + 36, cy - 6, cy + 6, 6.0, 0xffffff);
