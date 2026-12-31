@@ -258,8 +258,8 @@ fn folder(t: &Target) -> String {
 unsafe fn tile_name(dc: HDC, x0: i32, x1: i32, y: i32, name: &str) {
     SelectObject(dc, font(F_TILE).into());
     SetTextColor(dc, cref(FG));
-    let mut rc = RECT { left: px(x0), top: px(y), right: px(x1), bottom: px(y + 32) };
-    DrawTextW(dc, &mut name.encode_utf16().collect::<Vec<u16>>(), &mut rc, DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS);
+    let rc = RECT { left: px(x0), top: px(y), right: px(x1), bottom: px(y + 32) };
+    draw_text(dc, name, rc, DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
 }
 
 /// The launcher with nothing typed: recent apps, then all of them.
@@ -346,7 +346,7 @@ unsafe fn launch(s: &mut Search) {
 }
 
 /// First line of the clipboard's text.
-unsafe fn clipboard() -> Option<String> {
+pub(crate) unsafe fn clipboard() -> Option<String> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     OpenClipboard(None).ok()?;
     let text = GetClipboardData(13).ok().and_then(|h| { // CF_UNICODETEXT

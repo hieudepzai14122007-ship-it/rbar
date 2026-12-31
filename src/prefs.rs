@@ -52,7 +52,7 @@ const WM_PICKED: u32 = WM_APP + 30;
 enum Opt { H24, Date, NetName, Folder, Script, Hotkey, AddRemove }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Hit { Tab(u8), Close, EditFile, Chip(usize), Opt(Opt), Swatch(usize), Startup, OpenFolder, Reset }
+enum Hit { Tab(u8), Close, EditFile, Chip(usize), Opt(Opt), Swatch(usize), Startup, AutoHide, OpenFolder, Reset }
 
 /// A chip as last painted: its zone (0 left, 1 right, 2 available), place in that list, and box.
 struct Chip { zone: usize, idx: usize, id: String, rc: RECT }
@@ -239,7 +239,7 @@ unsafe fn chip(k: &mut Canvas, id: &str, x: i32, y: i32, w: i32, look: u8, accen
     label(dc, F_TEXT, x + 11 + measure(dc, F_ICON14, &g) + 7, y + CHIP_H / 2, &name, tc, false);
 }
 
-unsafe fn toggle(k: &mut Canvas, x: i32, cy: i32, on: bool) {
+pub(crate) unsafe fn toggle(k: &mut Canvas, x: i32, cy: i32, on: bool) {
     if on {
         k.pill(x, x + 40, cy - 10, cy + 10, 10.0, ON);
         k.pill(x + 24, x + 36, cy - 6, cy + 6, 6.0, 0xffffff);
@@ -538,18 +538,22 @@ unsafe fn general_tab(p: &Prefs, k: &mut Canvas, s: &settings::Settings, hits: &
     }
 
     label(dc, F_TEXT, x0, 172, "System", ICON, false);
-    k.boxed(x0, x1, 186, 360, 12.0, CARD_EDGE, CARD);
+    k.boxed(x0, x1, 186, 418, 12.0, CARD_EDGE, CARD);
     row(215, "Start with Windows", "Launch rbar when you sign in");
     toggle(k, x1 - 56, 215, startup());
     hits.push((RECT { left: x1 - 64, top: 199, right: x1 - 8, bottom: 231 }, Hit::Startup));
     k.line(x0 + 1, x1 - 1, 244, CARD_EDGE);
-    let file = settings::file().display().to_string();
-    row(273, "Settings file", &file);
-    let rc = button(k, x1 - 16, 273, Some('\u{E838}'), "Open folder", if hov(Hit::OpenFolder) { CHIP_HOVER } else { CHIP }, FG);
-    hits.push((rc, Hit::OpenFolder));
+    row(273, "Auto-hide", "Slide the bar away until the mouse touches the top of the screen");
+    toggle(k, x1 - 56, 273, s.autohide);
+    hits.push((RECT { left: x1 - 64, top: 257, right: x1 - 8, bottom: 289 }, Hit::AutoHide));
     k.line(x0 + 1, x1 - 1, 302, CARD_EDGE);
-    row(331, "Reset everything", "Layout, plugin options and accent go back to the defaults");
-    let rc = button(k, x1 - 16, 331, None, "Reset\u{2026}", if hov(Hit::Reset) { 0x3a2424 } else { RED_BG }, RED);
+    let file = settings::file().display().to_string();
+    row(331, "Settings file", &file);
+    let rc = button(k, x1 - 16, 331, Some('\u{E838}'), "Open folder", if hov(Hit::OpenFolder) { CHIP_HOVER } else { CHIP }, FG);
+    hits.push((rc, Hit::OpenFolder));
+    k.line(x0 + 1, x1 - 1, 360, CARD_EDGE);
+    row(389, "Reset everything", "Layout, plugin options and accent go back to the defaults");
+    let rc = button(k, x1 - 16, 389, None, "Reset\u{2026}", if hov(Hit::Reset) { 0x3a2424 } else { RED_BG }, RED);
     hits.push((rc, Hit::Reset));
 }
 
@@ -584,6 +588,10 @@ unsafe fn click(p: &mut Prefs, h: Hit) {
             return saved(p);
         }
         Hit::Startup => set_startup(!startup()),
+        Hit::AutoHide => {
+            settings::update(|s| s.autohide = !s.autohide);
+            return saved(p);
+        }
         Hit::Reset => {
             if pick(p.win, &[("Reset all settings to the defaults".into(), false), ("Cancel".into(), false)]) == Some(0) {
                 settings::update(|s| *s = settings::Settings::default());

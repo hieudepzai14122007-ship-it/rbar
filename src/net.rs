@@ -109,7 +109,7 @@ fn reuse(a: &Asked, iface: &GUID, now: Instant) -> bool {
 /// A physical wired adapter that is up.
 // ponytail: trusts the adapter's "hardware" flag; a virtual NIC that claims to be hardware and is
 // always up (some VM host-only adapters) would read as Ethernet. Check the default route if it bites.
-unsafe fn wired() -> bool {
+pub(crate) unsafe fn wired() -> bool {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     if GetIfTable2(&mut table).is_err() { return false }
     let t = &*table;
@@ -120,6 +120,9 @@ unsafe fn wired() -> bool {
     FreeMibTable(table as *const c_void);
     up
 }
+
+/// Ask Windows for the connection again next time: it was just changed.
+pub(crate) fn forget() { ASKED.with(|a| *a.borrow_mut() = None) }
 
 /// The connected Wi-Fi interface's network, if any. On Windows 11 24H2+ a desktop app without
 /// location access gets the connection query refused, or the SSID zeroed: then it's still Wi-Fi,

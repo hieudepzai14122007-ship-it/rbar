@@ -9,6 +9,7 @@ repository = "https://github.com/hieudepzai14122007-ship-it/rbar"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+windows-collections = "0.3" # names the list type radio.rs passes to WinRT; `windows` uses it already
 windows-core = "0.62" # the COM interface macro in cc.rs expands to windows_core paths
 
 [dependencies.windows]
@@ -19,6 +20,8 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Devices_Enumeration",
+    "Devices_Radios",
     "Media_Control",
     "Storage_Streams",
     "Foundation_Collections",

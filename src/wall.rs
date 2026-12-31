@@ -1,6 +1,7 @@
 ﻿//! Wallpaper gallery and transition, after YASB's wallpapers widget ("strip" gallery, "split"
 //! engine animation). Strip: a full-width band of slanted cards across the middle of the screen;
 //! wheel or arrow keys scroll, click centres a card, double-click or Enter applies it.
+//! Live wallpapers (folders, see live.rs) come first in it.
 
 use super::*;
 use std::{path::PathBuf, sync::mpsc, time::Instant};
@@ -100,7 +101,7 @@ fn load_thumbs(files: Vec<PathBuf>, first: usize) -> mpsc::Receiver<(usize, Vec<
         let n = files.len();
         let order = (0..n).map(|d| if d % 2 == 0 { (first + d / 2) % n } else { (first + n - d / 2 - 1) % n });
         for i in order {
-            let Some(px) = decode_cover(&f, &files[i], px(TW), px(HB), 2) else { continue };
+            let Some(px) = decode_cover(&f, &live::picture(&files[i]), px(TW), px(HB), 2) else { continue };
             if tx.send((i, px)).is_err() { return } // gallery closed
         }
     });
@@ -258,8 +259,9 @@ pub(crate) unsafe fn toggle() {
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..zeroed() };
         let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY), &mut mi);
         let m = mi.rcMonitor;
-        g.files = files();
-        let cur = current_wallpaper().map(|c| c.to_string_lossy().to_lowercase());
+        g.files = live::list();
+        g.files.extend(files());
+        let cur = live::current().or_else(|| current_wallpaper()).map(|c| c.to_string_lossy().to_lowercase());
         g.current = g.files.iter().position(|f| Some(f.to_string_lossy().to_lowercase()) == cur);
         let start = g.current.unwrap_or(0);
         (g.x, g.y, g.w) = (m.left, m.top + (m.bottom - m.top - px(HB)) / 2, m.right - m.left);
@@ -401,11 +403,15 @@ unsafe fn transition(new: PathBuf) {
     FRAME.with(|fr| *fr.borrow_mut() = None);
 }
 
-/// Change the wallpaper with the split animation (ignored while one is already playing).
+/// Change the wallpaper: a picture with the split animation, a folder as a live wallpaper
+/// (ignored while the last change is still going).
 pub(crate) fn apply(path: PathBuf) {
     if BUSY.swap(true, Relaxed) { return }
     std::thread::spawn(move || {
-        unsafe { transition(path) }
+        if path.is_dir() { live::play(&path) } else {
+            live::stop();
+            unsafe { transition(path) }
+        }
         BUSY.store(false, Relaxed);
     });
 }
