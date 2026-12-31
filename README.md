@@ -65,7 +65,8 @@ Open the settings window from the bar's right-click menu, rbar's tray icon, or w
   a drag. Click a chip to see that plugin's options.
 - **Options**: clock format and date, the network name, the wallpaper folder and gallery hotkey,
   the search hotkey, the quota script. Hotkeys are recorded: click the box and press the new combination.
-- **General**: accent colour, start with Windows, the settings file, reset everything.
+- **General**: accent colour, start with Windows, auto-hide (the bar slides away until the mouse
+  rests at the top of the screen, and windows get its space), the settings file, reset everything.
 
 ![Dragging a plugin](docs/settings-drag.png)
 
@@ -80,6 +81,7 @@ what you want to change:
   "left": ["launcher", "workspaces", "taskbar"],
   "right": ["stats", "media", "lang", "tray", "wallpaper", "quota", "network", "battery", "volume", "clock", "control"],
   "accent": "#4cc2ff",
+  "autohide": false,
   "plugins": {
     "launcher":  { "hotkey": "Alt+Space" },
     "wallpaper": { "dir": "C:\\Users\\you\\Pictures\\Wallpapers", "hotkey": "Alt+E" },

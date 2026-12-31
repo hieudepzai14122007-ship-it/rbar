@@ -15,6 +15,8 @@ pub(crate) struct Settings {
     pub left: Vec<String>,
     pub right: Vec<String>,
     pub accent: String,
+    /// Slide the bar away until the mouse touches the top of the screen.
+    pub autohide: bool,
     pub plugins: Plugins,
 }
 
@@ -58,6 +60,7 @@ impl Default for Settings {
             left: ids(&["launcher", "workspaces", "taskbar"]),
             right: ids(&["media", "lang", "tray", "wallpaper", "network", "battery", "volume", "clock", "control"]),
             accent: "#4cc2ff".into(),
+            autohide: false,
             plugins: Plugins::default(),
         }
     }
@@ -203,6 +206,7 @@ mod tests {
         assert!(!s.plugins.network.name);
         assert!(parse(r#"{"plugins":{"network":{"name":true}}}"#).plugins.network.name);
         assert_eq!(s.left, Settings::default().left);
+        assert!(!s.autohide && parse(r#"{"autohide":true}"#).autohide);
         assert_eq!(parse("not json"), Settings::default());
         assert!(!parses("not json") && !parses("") && !parses(r#"{"plugins":{"clock":{"h24":"yes"}}}"#)); // wrong type
         assert!(parses("{}") && parses(r#"{"left":[],"unknown":1}"#));

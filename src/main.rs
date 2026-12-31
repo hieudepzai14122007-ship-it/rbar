@@ -144,6 +144,12 @@ struct St {
     net: Option<net::Net>, // how we're connected, while the "network" plugin is on the bar
     ticks: u32,
     sig: String,
+    auto: bool, // auto-hide is on
+    out: bool, // the bar is out, or on its way
+    rows: i32, // how much of it shows, in physical pixels: 0 hidden, px(H) all
+    over: bool, // the mouse is on it (hidden: at the top edge)
+    since: Instant, // when `over` last changed
+    full: bool, // a fullscreen app is in front
 }
 
 thread_local!(static ST: RefCell<Option<St>> = const { RefCell::new(None) });
@@ -665,6 +671,7 @@ unsafe fn settings_changed() {
         register_hotkeys(st.hwnd);
         st.stats = cfg().has("stats").then(|| sample_stats(st.stats.as_ref()));
         st.net = cfg().has("network").then(|| net::read());
+        arrange(st);
         paint(st);
     });
     prefs::refresh();
@@ -979,6 +986,13 @@ impl Canvas {
     /// Show the bitmap as the layered window `hwnd` at screen position (x, y).
     unsafe fn present(self, hwnd: HWND, x: i32, y: i32) { self.present_alpha(hwnd, x, y, 255) }
 
+    /// Only the bottom `rows` physical rows, for the bar sliding in and out at the top of the screen.
+    unsafe fn present_bottom(self, hwnd: HWND, x: i32, y: i32, rows: i32) {
+        let (pos, size, src) = (POINT { x, y }, SIZE { cx: self.w, cy: rows }, POINT { x: 0, y: self.h - rows });
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..zeroed() };
+        let _ = UpdateLayeredWindow(hwnd, None, Some(&pos), Some(&size), Some(self.dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+    }
+
     /// Same, with the whole window faded to `alpha`. Keeps the canvas, for animations.
     unsafe fn present_alpha(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) {
         let (pos, size, src) = (POINT { x, y }, SIZE { cx: self.w, cy: self.h }, POINT::default());
@@ -1081,7 +1095,7 @@ unsafe fn islands(st: &St, c: &mut Canvas, left: &[String], right: &[String]) ->
 
 unsafe fn paint(st: &mut St) {
     let w = st.w;
-    if w <= 0 { return }
+    if w <= 0 || st.rows == 0 { return } // hidden: drawn afresh when it comes back
     let Some(mut c) = Canvas::new(w, px(H)) else { return };
     let (left, right) = layout();
     let (items, left_end, right_start) = islands(st, &mut c, &left, &right);
@@ -1099,7 +1113,7 @@ unsafe fn paint(st: &mut St) {
             };
         }
     }
-    c.present(st.hwnd, st.x, st.y);
+    c.present_bottom(st.hwnd, st.x, st.y, st.rows);
 }
 
 // ---------------------------------------------------------------- system tray
@@ -1395,7 +1409,8 @@ unsafe fn tray_icon(hwnd: HWND, add: bool) {
 
 // ---------------------------------------------------------------- window
 
-/// Reserve the strip at the top of the primary screen (stacks under any other appbar).
+/// Reserve the strip at the top of the primary screen (stacks under any other appbar). With
+/// auto-hide nothing is reserved: windows get the whole screen and the bar slides over them.
 unsafe fn dock(st: &mut St) {
     let mut abd = APPBARDATA {
         cbSize: size_of::<APPBARDATA>() as u32,
@@ -1404,10 +1419,76 @@ unsafe fn dock(st: &mut St) {
         rc: RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: px(H) },
         ..zeroed()
     };
+    // the request goes in memory shared with the first Shell_TrayWnd, which must be Explorer's and
+    // not our spy: that can pass the message on, but Explorer couldn't read it
+    let spy = FindWindowW(w!("Shell_TrayWnd"), None).ok().filter(|&h| {
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        pid == GetCurrentProcessId()
+    });
+    let spy_to = |z| if let Some(h) = spy { let _ = SetWindowPos(h, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); };
+    spy_to(HWND_BOTTOM);
     SHAppBarMessage(ABM_QUERYPOS, &mut abd);
     abd.rc.bottom = abd.rc.top + px(H);
-    SHAppBarMessage(ABM_SETPOS, &mut abd);
+    if !st.auto { SHAppBarMessage(ABM_SETPOS, &mut abd); }
+    spy_to(HWND_TOPMOST);
     (st.x, st.y, st.w) = (abd.rc.left, abd.rc.top, abd.rc.right - abd.rc.left);
+}
+
+// ---------------------------------------------------------------- auto-hide
+
+const PEEK: usize = 2; // timer: looks for the mouse, and moves the bar while it slides
+
+/// Whether the bar should be out, `ms` after the mouse came or went. `busy`: something of ours is
+/// open under it. The short wait at the edge lets the mouse pass by, or click a tab up there.
+fn wanted(out: bool, over: bool, busy: bool, ms: u128) -> bool {
+    if out { over || busy || ms < 500 } else { over && ms >= 120 }
+}
+
+/// The next step of the slide from `rows` to `to`: quick, then easing in.
+fn slide(rows: i32, to: i32) -> i32 {
+    let d = to - rows;
+    rows + d.signum() * ((d.abs() * 2 + 4) / 5)
+}
+
+/// Follow the auto-hide setting.
+unsafe fn arrange(st: &mut St) {
+    let on = cfg().autohide;
+    if on == st.auto { return }
+    (st.auto, st.out, st.rows, st.over, st.since) = (on, true, px(H), false, Instant::now());
+    if on { SetTimer(Some(st.hwnd), PEEK, 100, None); } else { let _ = KillTimer(Some(st.hwnd), PEEK); }
+    // sign up afresh: that gives back the strip, and `dock` claims one only without auto-hide
+    let _ = ShowWindow(st.hwnd, SW_SHOWNOACTIVATE);
+    let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: st.hwnd, uCallbackMessage: WM_APPBAR, ..zeroed() };
+    SHAppBarMessage(ABM_REMOVE, &mut abd);
+    SHAppBarMessage(ABM_NEW, &mut abd);
+    dock(st);
+    paint(st);
+}
+
+// ponytail: asks for the mouse position ten times a second. A 1 px window at the edge would be told
+// instead, but it would swallow clicks on whatever is up there.
+unsafe fn peek(st: &mut St, p: POINT) {
+    let deep = if st.out { px(H) } else { 1 };
+    let over = (st.x..st.x + st.w).contains(&p.x) && (st.y..st.y + deep).contains(&p.y)
+        // not in the way of a game, or of a window being dragged to the top
+        && (st.out || !st.full && GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0);
+    if over != st.over { (st.over, st.since) = (over, Instant::now()) }
+    let mut pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+    let out = wanted(st.out, over, pid == GetCurrentProcessId(), st.since.elapsed().as_millis());
+    if out != st.out {
+        st.out = out;
+        SetTimer(Some(st.hwnd), PEEK, 15, None);
+    }
+    let to = if out { px(H) } else { 0 };
+    if st.rows == to { return }
+    let hidden = st.rows == 0;
+    st.rows = slide(st.rows, to);
+    paint(st);
+    if hidden { let _ = SetWindowPos(st.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+    if st.rows == 0 { let _ = ShowWindow(st.hwnd, SW_HIDE); }
+    if st.rows == to { SetTimer(Some(st.hwnd), PEEK, 100, None); }
 }
 
 unsafe fn tick(st: &mut St) {
@@ -1425,6 +1506,7 @@ unsafe fn tick(st: &mut St) {
     if let Some(m) = st.vol.as_ref().and_then(|v| v.GetMute().ok()) { st.muted = m.as_bool() }
     if settings::reload_if_changed() {
         register_hotkeys(st.hwnd);
+        arrange(st);
         st.sig.clear(); // order, accent or clock options may have changed: repaint
         prefs::refresh();
     }
@@ -1537,6 +1619,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let x = (lp.0 & 0xffff) as i16 as i32; // physical: client x, or screen x for the wheel
     let hit = |st: &St, x: i32| { let x = lg(x); st.items.iter().find(|i| x >= i.x0 && x < i.x1).map(|i| i.kind) };
     match msg {
+        WM_TIMER if wp.0 == PEEK => {
+            let mut p = POINT::default();
+            if GetCursorPos(&mut p).is_ok() { with(|st| peek(st, p)); }
+        }
         WM_TIMER => { with(|st| tick(st)); }
         WM_HOTKEY if wp.0 == 2 => search::toggle(), // Alt+Space
         WM_HOTKEY => wall::toggle(), // Alt+E, YASB's gallery shortcut
@@ -1572,6 +1658,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if show_menu == Some(true) { menu(h) }
         }
         WM_APPBAR if wp.0 as u32 == ABN_FULLSCREENAPP => {
+            with(|st| st.full = lp.0 != 0);
             // step behind fullscreen games and video
             let z = if lp.0 != 0 { HWND_BOTTOM } else { HWND_TOPMOST };
             let _ = SetWindowPos(h, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1703,10 +1790,11 @@ fn main() {
         ST.with(|s| {
             *s.borrow_mut() = Some(St {
                 hwnd, x: 0, y: 0, w: 0, tasks: Vec::new(), fg: HWND::default(), ws: (0, 0), items: Vec::new(), hover: None,
-                quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, net_alt: false, muted: false, vol: None, stats: None, media: None, net: None, ticks: 0, sig: String::new(),
+                quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, net_alt: false, muted: false, vol: None, stats: None, media: None, net: None, ticks: 0, sig: String::new(), auto: false, out: true, rows: px(H), over: false, since: Instant::now(), full: false,
             })
         });
         with(|st| {
+            arrange(st); // first, so auto-hide never moves the windows
             dock(st);
             tick(st); // first read of mute state and windows, then the first paint
         });
@@ -1771,7 +1859,7 @@ mod tests {
             hwnd: HWND::default(), x: 0, y: 0, w: 1920, tasks: Vec::new(), fg: HWND::default(), ws: (3, 1), items: Vec::new(), hover: None,
             quota: None, quota_seen: None, quota_alt: false, bat_alt: false, clock_alt: false, net_alt: false, muted: false, vol: None, stats: None, media: None,
             net: Some(net::Net { link: net::Link::Wired, internet: true }), // fixed, whatever this machine is on
-            ticks: 0, sig: String::new(),
+            ticks: 0, sig: String::new(), auto: false, out: true, rows: px(H), over: false, since: Instant::now(), full: false,
         }
     }
 
@@ -1870,6 +1958,47 @@ mod tests {
             for y in y0..y1 { for x in x0..x1 {
                 if (y >= y0 + c && y < y1 - c) || (x >= x0 + c && x < x1 - c) { assert_eq!(rounded(x, y, x0, x1, y0, y1, r), 1.0, "{x},{y} r{r}") }
             } }
+        }
+    }
+
+    #[test]
+    fn auto_hide_timing() {
+        assert!(!wanted(false, true, false, 50) && wanted(false, true, false, 130)); // rest at the edge, not brush it
+        assert!(!wanted(false, false, true, 9999)); // the search opening doesn't bring it out
+        assert!(wanted(true, true, false, 9999) && wanted(true, false, true, 9999)); // stays under the mouse or a popup
+        assert!(wanted(true, false, false, 400) && !wanted(true, false, false, 500)); // lingers, then goes
+        for (from, to) in [(0, 36), (36, 0), (10, 63), (63, 0)] {
+            let mut at = from;
+            let steps = (1..).find(|_| { let was = at; at = slide(at, to); assert!((to - at).abs() < (to - was).abs()); at == to }).unwrap();
+            assert!((5..=12).contains(&steps), "{steps}"); // 15 ms each
+        }
+    }
+
+    /// A real window, far off screen: goes away, comes back when the mouse rests at its top edge.
+    #[test]
+    fn auto_hide_slides() {
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), w!(""), WS_POPUP | WS_VISIBLE, 0, 0, 0, 0, None, None, None, None).unwrap();
+            let mut st = St { hwnd, x: -20000, w: 800, auto: true, ..idle_bar() };
+            paint(&mut st);
+            let run = |st: &mut St, y: i32, full: bool, ms: u128| {
+                (st.full, st.since) = (full, Instant::now());
+                let t = Instant::now();
+                while t.elapsed().as_millis() < ms {
+                    peek(st, POINT { x: -19500, y });
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let mut r = RECT::default();
+                GetWindowRect(hwnd, &mut r).unwrap();
+                IsWindowVisible(hwnd).as_bool().then_some((r.top, r.bottom - r.top))
+            };
+            let all = Some((0, px(H)));
+            assert_eq!(run(&mut st, 10, false, 700), all); // under the mouse
+            assert_eq!(run(&mut st, 500, false, 1000), None);
+            assert_eq!(run(&mut st, 0, true, 400), None); // a game is in front
+            assert_eq!(run(&mut st, 500, false, 50), None);
+            assert_eq!(run(&mut st, 0, false, 700), all);
+            let _ = DestroyWindow(hwnd);
         }
     }
 
