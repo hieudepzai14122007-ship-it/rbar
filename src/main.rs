@@ -99,6 +99,7 @@ static KOMOREBI_MON: AtomicU32 = AtomicU32::new(0); // komorebi's index for the 
 
 mod apps;
 mod cc;
+mod live;
 mod media;
 mod net;
 mod prefs;

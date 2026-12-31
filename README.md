@@ -46,7 +46,7 @@ Windows and reads other apps' windows (for the taskbar). To check it yourself, b
 | Now playing | Title and artist of what's playing in any app | Play / pause; wheel skips tracks; middle click moves to the next app playing |
 | Keyboard | `VI` / `EN`: [UniKey](https://www.unikey.org)'s mode while it runs, else the focused window's keyboard layout | Flips UniKey's mode, or Win+Space |
 | Tray | Arrow that opens the tray icons | The apps' own tray menus |
-| Wallpaper | Picture icon | Wallpaper gallery (also <kbd>Alt</kbd>+<kbd>E</kbd>); right click picks a random one |
+| Wallpaper | Picture icon | Wallpaper gallery (also <kbd>Alt</kbd>+<kbd>E</kbd>), with [live wallpapers](#live-wallpapers) in it; right click picks a random picture |
 | Claude quota | 5-hour and 7-day usage pies | Shows reset times; right click refreshes |
 | Network | Wi-Fi with its signal bars, Ethernet, or offline; a warning icon when there's no internet. Optionally the network name | Wi-Fi panel: join, leave, switch off; middle click flips the name |
 | Battery | Level and charging state | Shows time remaining |
@@ -91,6 +91,13 @@ what you want to change:
   }
 }
 ```
+
+### Live wallpapers
+
+With [frame-rust](https://github.com/aliumutidiz/frame-rust) installed, the gallery also shows its live
+wallpapers, before the pictures. Double-click one to play it on every display; pick a picture to stop
+it. To add one, import it in frame-rust, or put its folder (the one with `project.json`) in the
+wallpaper folder. frame-rust restarts at each change, in the tray.
 
 ### Script plugins
 
